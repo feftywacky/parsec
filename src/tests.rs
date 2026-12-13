@@ -3,7 +3,8 @@
 use crate::model::Model;
 use crate::num::{self, SCALE};
 use crate::venue::keystore::{self, Keystore, WRONG_PASSPHRASE};
-use crate::venue::sign::{action_hash, approve_agent_digest, parse_address, sign_digest, sign_l1};
+use crate::venue::arbitrum::{self, DepositAuth};
+use crate::venue::sign::{action_hash, approve_agent_digest, parse_address, parse_key, sign_digest, sign_l1, withdraw_digest};
 use crate::venue::wire::{self, AssetInfo, Cancel, CancelAction, LeverageAction, Level, Order, OrderAction, OrderWire, Status};
 use crate::venue::ws::Feed;
 use crate::venue::{Event, Venue};
@@ -92,6 +93,33 @@ fn approve_agent_digest_and_signature_match_the_sdk() {
         hex::encode(sign_digest(&test_key(), &digest)),
         "80328cf90dc0ab62bc5d2d587df842d91dc3e6f09d7f4de623626eceb3389ea81e50e76e11c452d1b8fcd442929e7b77c490621f0a3ac7f540ada8b4b819cd5e1c"
     );
+}
+
+#[test]
+fn withdrawal_signature_matches_the_sdk() {
+    let key = parse_key("0x0123456789012345678901234567890123456789012345678901234567890123").unwrap();
+    let digest = withdraw_digest(0x66eee, "Testnet", "0x5e9ee1089755c3435139848e47e6635505d5a13a", "1", 1687816341423);
+    assert_eq!(
+        hex::encode(sign_digest(&key, &digest)),
+        "8363524c799e90ce9bc41022f7c39b4e9bdba786e5f9c72b20e43e1462c37cf958b1411a775938b83e29182e8ef74975f9054c8e97ebf5ec2dc8d51bfc8938811c"
+    );
+}
+
+#[test]
+fn deposits_route_through_circles_forwarder_to_this_account() {
+    let chain = &arbitrum::MAINNET;
+    let account = [0xab; 20];
+    let hook = arbitrum::forward_hook(&account);
+    assert_eq!(hex::encode(&hook), format!("{}{}0000000000000018{}00000000", hex::encode("cctp-forward"), "00".repeat(12), "ab".repeat(20)));
+    let auth = DepositAuth { amount: 10_000_000, valid_after: 1, valid_before: 2, nonce: [7; 32], signature: [9; 65], max_fee: 200_000, recipient: &account };
+    let data = arbitrum::deposit_call(chain, &auth);
+    let word = |i: usize| hex::encode(&data[4 + 32 * i..4 + 32 * (i + 1)]);
+    let forwarder = format!("{}{}", "00".repeat(12), hex::encode(chain.forwarder));
+    assert_eq!((word(0), word(8)), (word(8), format!("{:064x}", 10_000_000)));
+    assert_eq!((word(9), word(10), word(11)), (format!("{:064x}", 19), forwarder.clone(), forwarder));
+    assert_eq!((word(12), word(13), word(15)), (format!("{:064x}", 200_000), format!("{:064x}", 1000), format!("{:064x}", hook.len())));
+    assert_eq!(&data[4 + 32 * 16..4 + 32 * 16 + hook.len()], &hook[..]);
+    assert_eq!(data.len(), 4 + 32 * 18);
 }
 
 fn scratch_dir(name: &str) -> PathBuf {

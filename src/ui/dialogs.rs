@@ -117,15 +117,15 @@ impl Dialogs {
     }
 }
 
-fn banner(mainnet: bool, suffix: &str) -> Div {
+pub fn banner(mainnet: bool, suffix: &str) -> Div {
     txt(format!("{}{suffix}", if mainnet { "MAINNET" } else { "TESTNET" }), if mainnet { ASK } else { WARN })
 }
 
-fn para(text: impl Into<SharedString>, color: Rgba) -> Div {
+pub fn para(text: impl Into<SharedString>, color: Rgba) -> Div {
     div().text_color(color).whitespace_normal().child(text.into())
 }
 
-fn rule() -> Div {
+pub fn rule() -> Div {
     div().h(px(1.)).bg(BORDER).my_1()
 }
 
@@ -156,7 +156,10 @@ impl Parsec {
                 let title = if self.dialogs.reset_for_expiry { "Agent Approval Expired" } else { "Reset All Accounts" };
                 (title, 560., self.reset_body(window, cx))
             }
-            None => self.position_modal(cx)?,
+            None => match self.transfer_modal(cx) {
+                Some(found) => found,
+                None => self.position_modal(cx)?,
+            },
         };
         Some(
             div()

@@ -1,6 +1,7 @@
 //! Network threading model: one tokio runtime owns every socket and request. Results come back
 //! to the UI thread only as `Event`s on an unbounded channel; the UI calls into `Venue`, which
 //! never blocks it. Signing happens on the runtime with a `Session` the UI hands over.
+pub mod arbitrum;
 pub mod keystore;
 pub mod sign;
 pub mod wire;
@@ -57,6 +58,23 @@ pub enum Event {
     UnlockFailed(String),
     Setup(String),
     SetupFailed(String),
+    Transfer(Progress),
+    Arbitrum { usdc: i64, wei: u128 },
+}
+
+pub enum Progress {
+    Working(String),
+    Done(String),
+    Failed(String),
+}
+
+fn account_key(text: &str, session: &Session) -> Result<SigningKey, String> {
+    let key = sign::parse_key(text).map_err(|e| format!("Could not sign: {e}."))?;
+    let owner = sign::address_of(key.verifying_key());
+    if owner != session.master() {
+        return Err(format!("That key belongs to {}, not this account ({}).", sign::format_address(&owner), session.master_address()));
+    }
+    Ok(key)
 }
 
 pub enum Fetch {
@@ -345,8 +363,8 @@ impl Venue {
         });
     }
 
-    /// The account's own key signs exactly one `approveAgent` here and is dropped; only the new
-    /// agent key is stored, and it can trade but never withdraw.
+    /// The account's own key signs one `approveAgent` here and is dropped; only the new agent key
+    /// is stored, and it can trade but never withdraw.
     pub fn connect(&self, path: PathBuf, master_key: Zeroizing<String>, passphrase: Zeroizing<String>) {
         let venue = self.clone();
         self.handle.spawn(async move {
@@ -373,11 +391,7 @@ impl Venue {
         let (chain, chain_id) = if self.mainnet { ("Mainnet", 0xa4b1) } else { ("Testnet", 0x66eee) };
         let digest = sign::approve_agent_digest(chain_id, chain, &agent_address, &signed_name, nonce);
         let signature = {
-            let text = master_key.trim();
-            let mut raw = Zeroizing::new([0u8; 32]);
-            hex::decode_to_slice(text.strip_prefix("0x").unwrap_or(text), &mut *raw)
-                .map_err(|_| "Could not sign the approval: the private key must be 64 hex characters")?;
-            let key = SigningKey::from_slice(&*raw).map_err(|_| "Could not sign the approval: that is not a valid private key")?;
+            let key = sign::parse_key(&master_key).map_err(|e| format!("Could not sign the approval: {e}"))?;
             sign::sign_digest(&key, &digest)
         };
         drop(master_key);
@@ -415,4 +429,78 @@ impl Venue {
         keystore.write(path).map_err(|e| format!("Approved, but could not write {}: {e}", path.display()))?;
         Ok(Session::new(self.mainnet, master, SecretKey::new(*key)))
     }
+    pub fn arbitrum_balances(&self, owner: [u8; 20]) {
+        let venue = self.clone();
+        self.handle.spawn(async move { venue.read_arbitrum(&owner).await });
+    }
+
+    async fn read_arbitrum(&self, owner: &[u8; 20]) {
+        let chain = if self.mainnet { &arbitrum::MAINNET } else { &arbitrum::TESTNET };
+        match arbitrum::balances(&self.http, chain, owner).await {
+            Ok((usdc, wei)) => self.send(Event::Arbitrum { usdc: usdc as i64 * 100, wei }),
+            Err(e) => self.send(Event::Notice(1, format!("Could not read your Arbitrum balance: {e}"))),
+        }
+    }
+
+    pub fn withdraw(&self, session: Arc<Session>, key: Zeroizing<String>, amount: i64) {
+        let venue = self.clone();
+        self.handle.spawn(async move {
+            let progress = match venue.run_withdraw(&session, key, amount).await {
+                Ok(text) => Progress::Done(text),
+                Err(e) => Progress::Failed(e),
+            };
+            venue.send(Event::Transfer(progress));
+        });
+    }
+
+    async fn run_withdraw(&self, session: &Session, key: Zeroizing<String>, amount: i64) -> Result<String, String> {
+        let (chain, chain_id) = if self.mainnet { ("Mainnet", 0xa4b1) } else { ("Testnet", 0x66eee) };
+        let (destination, amount_text, time) = (session.master_address(), crate::num::wire(amount), now_ms());
+        let digest = sign::withdraw_digest(chain_id, chain, &destination, &amount_text, time);
+        let signature = sign::sign_digest(&account_key(&key, session)?, &digest);
+        drop(key);
+        let action = WithdrawAction {
+            typ: "withdraw3",
+            hyperliquid_chain: chain,
+            signature_chain_id: format!("0x{chain_id:x}"),
+            destination,
+            amount: amount_text.clone(),
+            time,
+        };
+        let body = SignedAction { action, nonce: time, signature: SignatureWire::new(&signature), vault_address: None };
+        let body = serde_json::to_value(&body).map_err(|e| e.to_string())?;
+        let response = self.post("/exchange", &body).await.map_err(|e| format!("The venue refused the withdrawal: {e}"))?;
+        if response["status"] != "ok" {
+            let reason = response["response"].as_str().map_or_else(|| response.to_string(), str::to_owned);
+            return Err(format!("The venue refused the withdrawal: {reason}"));
+        }
+        Ok(format!("Withdrawal of {amount_text} USDC submitted. It reaches your Arbitrum wallet in about 5 minutes."))
+    }
+
+    pub fn deposit(&self, session: Arc<Session>, key: Zeroizing<String>, amount: i64) {
+        let venue = self.clone();
+        self.handle.spawn(async move {
+            let progress = match venue.run_deposit(&session, key, amount).await {
+                Ok(text) => Progress::Done(text),
+                Err(e) => Progress::Failed(e),
+            };
+            venue.send(Event::Transfer(progress));
+            venue.read_arbitrum(&session.master()).await;
+        });
+    }
+
+    async fn run_deposit(&self, session: &Session, key: Zeroizing<String>, amount: i64) -> Result<String, String> {
+        let signing = account_key(&key, session)?;
+        drop(key);
+        let units = u64::try_from(amount / 100).map_err(|_| "The amount must be positive.")?;
+        let chain = if self.mainnet { &arbitrum::MAINNET } else { &arbitrum::TESTNET };
+        let report = |text: &str| self.send(Event::Transfer(Progress::Working(text.into())));
+        let hash = arbitrum::deposit(&self.http, chain, signing, session.master(), units, report).await?;
+        Ok(format!(
+            "Deposit of {} USDC confirmed on Arbitrum ({}). It reaches your perps balance shortly, less Circle's fee.",
+            arbitrum::usdc_text(units),
+            &hash[..10]
+        ))
+    }
+
 }
