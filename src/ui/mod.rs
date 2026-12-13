@@ -173,7 +173,7 @@ impl Parsec {
             bottom_tab: 0,
             open: None,
             coin_search,
-            book_usd: false,
+            book_usd: true,
             active_pane: saved.active.min(panes.len() - 1),
             panes,
             ticket: ticket::Ticket::new(cx),
@@ -415,6 +415,16 @@ impl Parsec {
             .child(conn("Market", 0, quotes, "The market data connection and its ping round trip. A quote is about half\nthat old when it arrives. Amber: connected, but no quotes yet."))
             .child(conn("Account", 1, account, "The account connection and its ping round trip. An order costs the whole\nround trip before its acknowledgement is back. Amber: connected, but the\naccount has not loaded yet."))
             .child(div().flex_1())
+            .when(self.sizes != layout::Sizes::default(), |d| {
+                d.child(
+                    small_button("reset-layout", "Reset layout")
+                        .tooltip(tip("Put every panel and chart split back to its default size."))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sizes = layout::Sizes::default();
+                            cx.notify();
+                        })),
+                )
+            })
             .when(self.m.session.is_some(), |d| {
                 d.child(small_button("transfer-button", "Deposit / Withdraw").on_click(cx.listener(|this, _, window, cx| this.open_transfer(window, cx))))
             })
@@ -472,6 +482,9 @@ impl Render for Parsec {
                 }
                 let mut changed = false;
                 for pane in &mut this.panes {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        pane.chart.release();
+                    }
                     changed |= pane.chart.on_move(e.position, e.modifiers.shift);
                 }
                 if changed {

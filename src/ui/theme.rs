@@ -192,21 +192,23 @@ pub fn menu_item(id: impl Into<ElementId>, label: impl Into<SharedString>, selec
 }
 
 pub fn dropdown(id: impl Into<ElementId>, label: impl Into<SharedString>, width: f32) -> Stateful<Div> {
-    div()
-        .id(id)
-        .w(px(width))
-        .h(px(22.))
-        .px_2()
-        .flex()
-        .items_center()
-        .justify_between()
-        .rounded(px(3.))
-        .border_1()
-        .border_color(BORDER)
-        .bg(RAISED)
-        .cursor_pointer()
-        .child(div().whitespace_nowrap().overflow_hidden().child(label.into()))
-        .child(txt("▾", MUTED))
+    dropdown_fit(id, label).w(px(width))
+}
+
+pub fn dropdown_fit(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div().id(id).group("dropdown").h(px(22.)).flex().items_center().cursor_pointer().child(
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .h_full()
+            .min_w_0()
+            .px_1p5()
+            .rounded(px(3.))
+            .group_hover("dropdown", |s| s.bg(RAISED))
+            .child(div().min_w_0().whitespace_nowrap().overflow_hidden().child(label.into()))
+            .child(txt("▾", MUTED)),
+    )
 }
 
 pub fn ui_font() -> Font {
