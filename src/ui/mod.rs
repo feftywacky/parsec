@@ -3,12 +3,14 @@
 mod chart;
 mod dialogs;
 mod input;
+mod layout;
 mod panels;
 mod theme;
 mod ticket;
 
-use crate::model::Model;
+use crate::model::{INTERVALS, Model, ONE_MINUTE};
 use crate::venue::{Event, Venue};
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 use input::TextInput;
 use std::cell::Cell;
@@ -19,6 +21,14 @@ use theme::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 actions!(parsec, [Quit, Escape]);
+
+const TICKET_MIN: f32 = 300.;
+const TICKET_MAX: f32 = 640.;
+const BOOK_MIN: f32 = 260.;
+const BOOK_MAX: f32 = 640.;
+const CHART_MIN: f32 = 320.;
+const BOTTOM_MIN: f32 = 120.;
+const MAIN_MIN: f32 = 300.;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Popup {
@@ -37,6 +47,11 @@ pub enum Popup {
 pub enum Drag {
     Pct,
     Leverage,
+    Book,
+    Ticket,
+    Bottom,
+    PaneCols,
+    PaneRows,
 }
 
 pub struct Parsec {
@@ -52,6 +67,10 @@ pub struct Parsec {
     pub panels: panels::PanelUi,
     pub dialogs: dialogs::Dialogs,
     pub drag: Option<Drag>,
+    pub sizes: layout::Sizes,
+    pub grid_bounds: Rc<Cell<Bounds<Pixels>>>,
+    layout_path: PathBuf,
+    saved_layout: Option<layout::Saved>,
     pct_bounds: Rc<Cell<Bounds<Pixels>>>,
     leverage_bounds: Rc<Cell<Bounds<Pixels>>>,
     root_focus: FocusHandle,
@@ -109,6 +128,9 @@ impl Parsec {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
                 if this.update(cx, |this, cx| {
                     this.m.tick();
+                    if this.drag.is_none() {
+                        this.save_layout();
+                    }
                     cx.notify();
                 })
                 .is_err()
@@ -120,19 +142,46 @@ impl Parsec {
         .detach();
         let coin_search = cx.new(|cx| TextInput::new(cx, "Search...", false));
         cx.subscribe(&coin_search, |_, _, _: &input::InputEvent, cx| cx.notify()).detach();
+        cx.on_app_quit(|this, _| {
+            this.save_layout();
+            std::future::ready(())
+        })
+        .detach();
+        let layout_path = layout::path(venue.mainnet);
+        let saved_layout = layout::load(&layout_path);
+        let saved = saved_layout.clone().unwrap_or_default();
+        let mut m = Model::new(venue, keystore);
+        let mut panes: Vec<chart::Pane> = Vec::new();
+        for (k, p) in saved.panes.iter().take(chart::MAX_PANES).enumerate() {
+            let interval = layout::interval_index(&p.interval).unwrap_or(ONE_MINUTE);
+            let coin = if k == 0 {
+                m.start_coin = Some(p.coin.clone());
+                None
+            } else {
+                Some(p.coin.clone())
+            };
+            panes.push(chart::Pane::restored(coin, interval, p.log, p.volume));
+        }
+        if panes.is_empty() {
+            panes.push(chart::Pane::new(None, ONE_MINUTE));
+        }
         let mut parsec = Self {
-            m: Model::new(venue, keystore),
+            m,
             side_tab: 0,
             bottom_tab: 0,
             open: None,
             coin_search,
             book_usd: false,
-            panes: vec![chart::Pane::new(None, crate::model::ONE_MINUTE)],
-            active_pane: 0,
+            active_pane: saved.active.min(panes.len() - 1),
+            panes,
             ticket: ticket::Ticket::new(cx),
             panels: panels::PanelUi::new(cx),
             dialogs: dialogs::Dialogs::new(cx),
             drag: None,
+            sizes: saved.sizes,
+            grid_bounds: Rc::default(),
+            layout_path,
+            saved_layout,
             pct_bounds: Rc::default(),
             leverage_bounds: Rc::default(),
             root_focus: cx.focus_handle(),
@@ -182,18 +231,127 @@ impl Parsec {
         cx.notify();
     }
 
-    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn drag_to(&mut self, position: Point<Pixels>, viewport: Size<Pixels>, cx: &mut Context<Self>) {
         let Some(drag) = self.drag else { return };
-        let bounds = if drag == Drag::Pct { self.pct_bounds.get() } else { self.leverage_bounds.get() };
-        if bounds.size.width <= px(0.) {
-            return;
-        }
-        let fraction = ((position.x - bounds.left()) / bounds.size.width).clamp(0., 1.);
+        let (w, h) = (f32::from(viewport.width), f32::from(viewport.height));
+        let (x, y) = (f32::from(position.x), f32::from(position.y));
+        let fraction = |bounds: Bounds<Pixels>| (bounds.size.width > px(0.)).then(|| ((position.x - bounds.left()) / bounds.size.width).clamp(0., 1.));
         match drag {
-            Drag::Pct => self.ticket.set_pct((fraction * 100.).round() as i64, &self.m, cx),
-            Drag::Leverage => self.ticket.set_leverage(fraction, &self.m),
+            Drag::Pct => {
+                if let Some(f) = fraction(self.pct_bounds.get()) {
+                    self.ticket.set_pct((f * 100.).round() as i64, &self.m, cx);
+                }
+            }
+            Drag::Leverage => {
+                if let Some(f) = fraction(self.leverage_bounds.get()) {
+                    self.ticket.set_leverage(f, &self.m);
+                }
+            }
+            Drag::Ticket => self.sizes.ticket = Some((w - x).clamp(TICKET_MIN, TICKET_MAX)),
+            Drag::Book => {
+                let (ticket, _, _) = self.panel_sizes(w, h);
+                self.sizes.book = Some((w - ticket - x).clamp(BOOK_MIN, BOOK_MAX));
+            }
+            Drag::Bottom => self.sizes.bottom = Some((h - y).clamp(BOTTOM_MIN, (h - MAIN_MIN).max(BOTTOM_MIN))),
+            Drag::PaneCols => {
+                let b = self.grid_bounds.get();
+                if b.size.width > px(0.) {
+                    self.sizes.cols = ((position.x - b.left()) / b.size.width).clamp(0.2, 0.8);
+                }
+            }
+            Drag::PaneRows => {
+                let b = self.grid_bounds.get();
+                if b.size.height > px(0.) {
+                    self.sizes.rows = ((position.y - b.top()) / b.size.height).clamp(0.2, 0.8);
+                }
+            }
         }
         cx.notify();
+    }
+
+    fn drag_move(&mut self, e: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        if e.pressed_button == Some(MouseButton::Left) {
+            self.drag_to(e.position, window.viewport_size(), cx);
+        } else {
+            self.end_drag();
+            cx.notify();
+        }
+    }
+
+    fn panel_sizes(&self, w: f32, h: f32) -> (f32, f32, f32) {
+        let ticket = self.sizes.ticket.unwrap_or((w * 0.20).clamp(320., 420.)).clamp(TICKET_MIN, TICKET_MAX);
+        let book = self.sizes.book.unwrap_or((w * 0.21).clamp(320., 440.)).clamp(BOOK_MIN, BOOK_MAX);
+        let book = book.min(w - CHART_MIN - ticket).max(BOOK_MIN);
+        let ticket = ticket.min(w - CHART_MIN - book).max(TICKET_MIN);
+        let bottom = self.sizes.bottom.unwrap_or((h * 0.24).clamp(200., 320.)).clamp(BOTTOM_MIN, (h - MAIN_MIN).max(BOTTOM_MIN));
+        (ticket, book, bottom)
+    }
+
+    fn reset_size(&mut self, drag: Drag) {
+        match drag {
+            Drag::Ticket => self.sizes.ticket = None,
+            Drag::Book => self.sizes.book = None,
+            Drag::Bottom => self.sizes.bottom = None,
+            Drag::PaneCols => self.sizes.cols = 0.5,
+            Drag::PaneRows => self.sizes.rows = 0.5,
+            Drag::Pct | Drag::Leverage => {}
+        }
+    }
+
+    pub fn splitter(&self, id: &'static str, drag: Drag, cx: &mut Context<Self>) -> Stateful<Div> {
+        let vertical = matches!(drag, Drag::Book | Drag::Ticket | Drag::PaneCols);
+        let held = self.drag == Some(drag);
+        div()
+            .id(id)
+            .group(id)
+            .absolute()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .map(|d| if vertical { d.w(px(7.)).cursor(CursorStyle::ResizeLeftRight) } else { d.h(px(7.)).cursor(CursorStyle::ResizeUpDown) })
+            .child(
+                div()
+                    .map(|d| if vertical { d.w(px(2.)).h_full() } else { d.h(px(2.)).w_full() })
+                    .when(held, |d| d.bg(ACCENT))
+                    .group_hover(id, |s| s.bg(ACCENT)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    if e.click_count >= 2 {
+                        this.reset_size(drag);
+                    } else {
+                        this.drag = Some(drag);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn layout_snapshot(&self) -> layout::Saved {
+        let panes = (0..self.panes.len())
+            .map(|k| {
+                let (log, volume) = self.panes[k].view();
+                layout::SavedPane { coin: self.pane_coin(k), interval: INTERVALS[self.panes[k].interval].0.to_string(), log, volume }
+            })
+            .collect();
+        layout::Saved { panes, active: self.active_pane, sizes: self.sizes }
+    }
+
+    fn save_layout(&mut self) {
+        if self.m.coin.is_empty() {
+            return;
+        }
+        let snapshot = self.layout_snapshot();
+        if self.saved_layout.as_ref() == Some(&snapshot) {
+            return;
+        }
+        if let Err(e) = layout::save(&self.layout_path, &snapshot) {
+            self.m.notice(1, format!("could not save the window layout: {e}"));
+        }
+        self.saved_layout = Some(snapshot);
     }
 
     fn end_drag(&mut self) {
@@ -269,9 +427,8 @@ impl Render for Parsec {
         self.sync_charts();
         let viewport = window.viewport_size();
         let (w, h) = (f32::from(viewport.width), f32::from(viewport.height));
-        let ticket_w = (w * 0.20).clamp(320., 420.);
-        let book_w = (w * 0.21).clamp(320., 440.);
-        let bottom_h = (h * 0.24).clamp(200., 320.);
+        let (ticket_w, book_w, bottom_h) = self.panel_sizes(w, h);
+        let resizing = self.drag.filter(|d| !matches!(d, Drag::Pct | Drag::Leverage));
         let menu_bar = self.menu_bar(cx);
         let strip = self.instrument_strip(window, cx);
         let chart = self.chart_panel(window, cx);
@@ -300,9 +457,9 @@ impl Render for Parsec {
                 }
                 cx.notify();
             }))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
                 if this.drag.is_some() {
-                    this.drag_to(e.position, cx);
+                    this.drag_move(e, window, cx);
                 }
                 let mut changed = false;
                 for pane in &mut this.panes {
@@ -329,11 +486,34 @@ impl Render for Parsec {
                     .flex()
                     .flex_1()
                     .min_h_0()
+                    .relative()
                     .child(panel().flex_1().min_w_0().child(chart))
                     .child(panel().w(px(book_w)).flex_none().child(side))
-                    .child(panel().w(px(ticket_w)).flex_none().child(ticket)),
+                    .child(panel().w(px(ticket_w)).flex_none().child(ticket))
+                    .child(self.splitter("split-book", Drag::Book, cx).top_0().bottom_0().left(px(w - ticket_w - book_w - 3.5)))
+                    .child(self.splitter("split-ticket", Drag::Ticket, cx).top_0().bottom_0().left(px(w - ticket_w - 3.5))),
             )
             .child(panel().h(px(bottom_h)).flex_none().child(bottom))
+            .child(self.splitter("split-bottom", Drag::Bottom, cx).left_0().right_0().top(px(h - bottom_h - 3.5)))
+            .when_some(resizing, |d, drag| {
+                let vertical = matches!(drag, Drag::Book | Drag::Ticket | Drag::PaneCols);
+                d.child(
+                    div()
+                        .id("resizing")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .cursor(if vertical { CursorStyle::ResizeLeftRight } else { CursorStyle::ResizeUpDown })
+                        .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| this.drag_move(e, window, cx)))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                this.end_drag();
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
             .children(modal)
     }
 }

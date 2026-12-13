@@ -779,9 +779,9 @@ impl Parsec {
                     .gap_2()
                     .child(slider("pct", t.pct_slider as f32 / 100., format!("{}%", t.pct_slider), pct_bounds).on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        cx.listener(|this, e: &MouseDownEvent, window, cx| {
                             this.drag = Some(Drag::Pct);
-                            this.drag_to(e.position, cx);
+                            this.drag_to(e.position, window.viewport_size(), cx);
                         }),
                     ))
                     .child(txt("% of max", TEXT).w(px(label_w))),
@@ -819,9 +819,9 @@ impl Parsec {
                     .child(
                         slider("leverage", (t.leverage - 1) as f32 / (max_lev - 1).max(1) as f32, format!("{}x", t.leverage), leverage_bounds).on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                            cx.listener(|this, e: &MouseDownEvent, window, cx| {
                                 this.drag = Some(Drag::Leverage);
-                                this.drag_to(e.position, cx);
+                                this.drag_to(e.position, window.viewport_size(), cx);
                             }),
                         ),
                     )
