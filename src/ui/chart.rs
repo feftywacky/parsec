@@ -1,5 +1,5 @@
 use super::theme::*;
-use super::{Parsec, Popup};
+use super::{Drag, Parsec, Popup};
 use crate::model::{FIRST_VENUE, INTERVALS};
 use crate::num::{self, SCALE};
 use crate::venue::now_ms;
@@ -1074,6 +1074,20 @@ impl Pane {
     pub fn new(coin: Option<String>, interval: usize) -> Self {
         Self { coin, interval, chart: Chart::default() }
     }
+
+    pub fn restored(coin: Option<String>, interval: usize, log: bool, volume: bool) -> Self {
+        let pane = Self::new(coin, interval);
+        {
+            let mut s = pane.chart.s.borrow_mut();
+            (s.log, s.volume) = (log, volume);
+        }
+        pane
+    }
+
+    pub fn view(&self) -> (bool, bool) {
+        let s = self.chart.s.borrow();
+        (s.log, s.volume)
+    }
 }
 
 impl Parsec {
@@ -1083,7 +1097,7 @@ impl Parsec {
 
     pub fn sync_charts(&mut self) {
         let charts: Vec<(String, usize)> =
-            (0..self.panes.len()).map(|k| (self.pane_coin(k), self.panes[k].interval)).filter(|(coin, _)| !coin.is_empty()).collect();
+            (0..self.panes.len()).map(|k| (self.pane_coin(k), self.panes[k].interval)).filter(|(coin, _)| self.m.asset(coin).is_some()).collect();
         self.m.set_charts(&charts);
     }
 
@@ -1252,16 +1266,30 @@ impl Parsec {
         if n == 1 {
             return cells.remove(0);
         }
+        let (cols, rows) = (self.sizes.cols, self.sizes.rows);
         let second = cells.split_off(2);
-        let row = |cells: Vec<AnyElement>| div().flex().flex_1().min_h_0().gap(px(1.)).children(cells);
+        let two_rows = !second.is_empty();
+        let row = |mut cells: Vec<AnyElement>| {
+            let rest = cells.split_off(1);
+            let first = cells.remove(0);
+            let first = if rest.is_empty() { first } else { div().flex().flex_none().w(relative(cols)).min_w_0().child(first).into_any_element() };
+            div().flex().min_h_0().gap(px(1.)).child(first).children(rest)
+        };
+        let top = row(cells);
+        let probe = self.grid_bounds.clone();
+        let split_cols = self.splitter("split-cols", Drag::PaneCols, cx).top_0().left(relative(cols)).ml(px(-3.5));
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .gap(px(1.))
             .bg(BORDER)
-            .child(row(cells))
-            .when(!second.is_empty(), |d| d.child(row(second)))
+            .child(canvas(move |bounds, _, _| probe.set(bounds), |_, _, _, _| {}).absolute().size_full())
+            .child(if two_rows { top.flex_none().h(relative(rows)) } else { top.flex_1() })
+            .when(two_rows, |d| d.child(row(second).flex_1()))
+            .child(if two_rows && n == 3 { split_cols.h(relative(rows)) } else { split_cols.bottom_0() })
+            .when(two_rows, |d| d.child(self.splitter("split-rows", Drag::PaneRows, cx).left_0().right_0().top(relative(rows)).mt(px(-3.5))))
             .into_any_element()
     }
 
@@ -1337,7 +1365,8 @@ impl Parsec {
         let coin = self.pane_coin(k);
         let interval = self.panes[k].interval;
         let Some(market) = self.m.markets.get(&coin).filter(|_| !coin.is_empty()) else {
-            return message("waiting for market data...".into());
+            let listed = self.m.universe.is_empty() || self.m.asset(&coin).is_some();
+            return message(if listed { "waiting for market data...".into() } else { format!("{coin} is not listed") });
         };
         let candles = market.candles[interval].clone();
         let label = INTERVAL_LABELS[interval];

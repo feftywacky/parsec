@@ -409,6 +409,7 @@ pub struct Model {
     pub universe: Vec<AssetInfo>,
     index: HashMap<String, usize>,
     pub coin: String,
+    pub start_coin: Option<String>,
     charts: Vec<(String, usize)>,
     candle_subs: BTreeSet<(String, usize)>,
     pub subs: Vec<Value>,
@@ -487,6 +488,7 @@ impl Model {
             universe: Vec::new(),
             index: HashMap::new(),
             coin: String::new(),
+            start_coin: None,
             charts: Vec::new(),
             candle_subs: BTreeSet::new(),
             subs: Vec::new(),
@@ -570,10 +572,12 @@ impl Model {
         match event {
             Event::Meta(universe) => {
                 self.index = universe.iter().enumerate().map(|(i, a)| (a.name.clone(), i)).collect();
-                let initial = universe
-                    .iter()
-                    .find(|a| a.name == "BTC" && !a.is_delisted)
-                    .or_else(|| universe.iter().find(|a| !a.is_delisted))
+                let start = self.start_coin.take();
+                let listed = || universe.iter().filter(|a| !a.is_delisted);
+                let initial = listed()
+                    .find(|a| Some(&a.name) == start.as_ref())
+                    .or_else(|| listed().find(|a| a.name == "BTC"))
+                    .or_else(|| listed().next())
                     .map(|a| a.name.clone());
                 self.universe = universe;
                 if let (Some(coin), true) = (initial, self.coin.is_empty()) {
