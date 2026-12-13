@@ -1,5 +1,4 @@
 #pragma once
-
 #include "app/engine.hpp"
 #include "ui/panels.hpp"
 
@@ -7,12 +6,8 @@ struct GLFWwindow;
 
 namespace pc::ui {
 
-// The UI boundary intentionally only consumes engine snapshots. A GLFW/ImGui frontend can
-// be enabled without giving rendering code access to networking or order state.
-//
-// Window names below are the panel dock targets built by AppWindow's default layout
-// (docs/02-architecture.md §7). Panel authors should `ImGui::Begin(kWindow...)` using these
-// exact names so their panels land in the right dock node.
+// Panel window names: each panel calls ImGui::Begin with its own, and the default layout
+// docks them by these names.
 inline constexpr const char* kWindowInstruments = "Instruments";
 inline constexpr const char* kWindowChart = "Chart";
 inline constexpr const char* kWindowOrderBook = "Order Book";
@@ -30,16 +25,17 @@ class AppWindow {
 public:
     explicit AppWindow(app::Engine& engine) : engine_(engine) {}
 
+    // Opens the window and runs the UI until it is closed. Returns the process exit code.
     int run();
 
 private:
-    void build_default_layout(unsigned int dockspace_id);
-    void draw_panels(PanelContext& ctx);
+    bool draw_frame();
 
     app::Engine& engine_;
     GLFWwindow* window_{};
-    bool layout_built_{false};
+    bool layout_built_{};
     ViewState view_{};
+    pc_bbo last_bbo_{};
 };
 
 }  // namespace pc::ui

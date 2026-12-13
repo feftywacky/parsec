@@ -11,11 +11,7 @@
 namespace pc::ui {
 namespace {
 
-// --- view limits -----------------------------------------------------------------------
-// TradingView's own defaults, adjusted for a desktop pane: bar spacing 8 rather than the 6 a
-// web widget ships, and a hard floor of 1px per bar. Below one pixel a candle is not a candle,
-// and the alternative -- aggregating bars into buckets to fake it -- draws a chart whose bars
-// are not the bars the venue published.
+// Zoom limits, in pixels per bar. Below one pixel a candle is not a candle.
 constexpr float kMinBarSpacing = 1.0F;
 constexpr float kMaxBarSpacing = 60.0F;
 constexpr float kDefaultBarSpacing = 8.0F;
@@ -24,52 +20,42 @@ constexpr double kMinVisibleBars = 2.0;      // never let a pan leave the pane b
 constexpr float kZoomPerNotch = 1.10F;       // ±10% of bar spacing, as TradingView zooms
 constexpr double kScrollAnimSeconds = 0.4;
 
-// Price headroom, as fractions of pane height rather than of the price range: a 10% margin
-// should be 10% of the screen at any volatility, which is not what padding the range gives.
-// The bottom is deliberately deep enough to clear the volume histogram.
+// Headroom as fractions of pane height; the bottom one clears the volume histogram.
 constexpr double kTopMargin = 0.10;
 constexpr double kBottomMarginVolume = 0.25;
 constexpr double kBottomMargin = 0.08;
 constexpr float kVolumeFrac = 0.20F;
 
-constexpr ImU32 kGrid = IM_COL32(37, 54, 60, 255);
-constexpr ImU32 kAxisText = IM_COL32(112, 135, 140, 255);
-constexpr ImU32 kAxisTextMajor = IM_COL32(168, 190, 194, 255);
-constexpr ImU32 kCrosshair = IM_COL32(149, 152, 161, 235);  // TradingView's #9598A1
-constexpr ImU32 kChipBg = IM_COL32(26, 40, 46, 255);
-constexpr ImU32 kChipText = IM_COL32(226, 236, 238, 255);
+constexpr ImU32 kGrid = IM_COL32(42, 44, 49, 255);
+constexpr ImU32 kAxisText = IM_COL32(134, 140, 149, 255);
+constexpr ImU32 kAxisTextMajor = IM_COL32(178, 183, 190, 255);
+constexpr ImU32 kCrosshair = IM_COL32(150, 155, 164, 220);
+constexpr ImU32 kChipBg = IM_COL32(50, 53, 58, 255);
+constexpr ImU32 kChipText = IM_COL32(211, 214, 218, 255);
+constexpr ImVec4 kCandleUp = kColorBid;
+constexpr ImVec4 kCandleDown = kColorAsk;
 
-// Candle green and red are NOT the app's long/short palette. Every serious terminal --
-// Hyperliquid's own web app included -- paints candles in TradingView's material teal/red and
-// keeps its brand green/red for buttons, book rows and P&L, because the two are read
-// differently: candles are a texture you scan, chrome is a signal you act on.
-constexpr ImVec4 kCandleUp{0.149F, 0.651F, 0.604F, 1.0F};    // #26A69A
-constexpr ImVec4 kCandleDown{0.937F, 0.325F, 0.314F, 1.0F};  // #EF5350
-
-// The ruler is deliberately a colour nothing else on this chart uses. It is scaffolding, not
-// market data, and it must never be mistaken for a level someone put there on purpose.
-constexpr ImU32 kMeasureLine = IM_COL32(41, 98, 255, 255);  // #2962FF
-constexpr ImU32 kMeasureFill = IM_COL32(41, 98, 255, 38);
-constexpr ImU32 kMeasureEdge = IM_COL32(41, 98, 255, 130);
+// The ruler has a colour of its own: it is scaffolding, not a level someone placed.
+constexpr ImU32 kMeasureLine = IM_COL32(92, 122, 168, 255);
+constexpr ImU32 kMeasureFill = IM_COL32(138, 164, 200, 34);
+constexpr ImU32 kMeasureEdge = IM_COL32(138, 164, 200, 120);
 
 ImU32 col_of(const ImVec4& c, float alpha = 1.0F) noexcept {
     return ImGui::GetColorU32(ImVec4(c.x, c.y, c.z, c.w * alpha));
 }
 
-// Black or white, whichever stays readable on `bg`. TradingView's own weighting (an NTSC-ish
-// luma) with its 160/255 threshold -- worth copying verbatim, because the alternative is that
-// one day someone gives a level an amber tag and the price on it becomes unreadable.
+// Dark or light text, whichever stays readable on `bg`.
 ImU32 contrast_text(const ImVec4& bg) noexcept {
     const float luma = 0.199F * bg.x + 0.687F * bg.y + 0.114F * bg.z;
-    return luma > 0.627F ? IM_COL32(12, 18, 22, 255) : IM_COL32(255, 255, 255, 255);
+    return luma > 0.5F ? IM_COL32(24, 25, 28, 255) : IM_COL32(236, 238, 241, 255);
 }
 
 float snap(float v) noexcept {
     return std::floor(v) + 0.5F;
 }
 
-// ImDrawList has no dash pattern, so dashes are walked out by hand, on whole-pixel steps so
-// they land on the same grid the gridlines do and never shimmer while panning.
+// ImDrawList has no dash pattern; these walk one out on whole pixels so it does not shimmer while
+// panning.
 void dashed_h(ImDrawList* dl, float x_from, float x_to, float y, ImU32 c, float thickness,
               float dash, float gap) {
     const float sy = snap(y);
@@ -84,11 +70,8 @@ void dashed_v(ImDrawList* dl, float y_from, float y_to, float x, ImU32 c, float 
         dl->AddLine(ImVec2(sx, y), ImVec2(sx, std::min(y + dash, y_to)), c, thickness);
 }
 
-// Candle body width for a given bar spacing, from TradingView's optimalCandlestickWidth. A
-// fixed fraction reads too fat when zoomed in and closes the gap between bars entirely when
-// zoomed out, so the coefficient eases from 1.0 towards 0.8 as bars get wider. Rounded to whole
-// pixels and forced odd, so the 1px wick sits exactly on the body's centre column -- which is
-// what stops a row of candles looking unevenly weighted.
+// Candle body width for a bar spacing: eases from the full spacing towards 80% as bars widen, on
+// whole odd pixels so the 1px wick sits on the centre column.
 float body_width(float bar_spacing) noexcept {
     if (bar_spacing >= 2.5F && bar_spacing <= 4.0F)
         return 3.0F;
@@ -152,8 +135,7 @@ void scale_price(double& lo, double& hi, bool log, double factor, double pivot) 
     hi = log ? std::pow(10.0, nb) : nb;
 }
 
-// A line with a head on its far end. Used for the ruler's two axes, whose whole job is to say
-// which way the move went.
+// A line with an arrowhead on its far end.
 void arrow(ImDrawList* dl, ImVec2 from, ImVec2 to, ImU32 col) {
     const float dx = to.x - from.x;
     const float dy = to.y - from.y;
@@ -176,9 +158,8 @@ struct TagSlot {
     float half{};
 };
 
-// Tags share one narrow strip of gutter, so two that land on the same pixels are unreadable
-// rather than merely untidy. Higher-ranked tags are placed first and later ones simply do not
-// draw -- nudging them apart would put a price label at a price it is not at.
+// Tags share one strip of gutter. Higher-ranked ones are placed first, and one that would overlap
+// is not drawn: nudging it would put a price label at a price it is not at.
 bool slot_free(const TagSlot* taken, int count, float y, float half) noexcept {
     for (int i = 0; i < count; ++i) {
         if (std::abs(taken[i].y - y) < taken[i].half + half + 1.0F)
@@ -187,9 +168,8 @@ bool slot_free(const TagSlot* taken, int count, float y, float half) noexcept {
     return true;
 }
 
-// A price tag in the axis gutter. `arrow` points off-screen for a level the pane has scrolled
-// past: a liquidation price you cannot see is the one you most need told about, so the tag
-// pins to the edge rather than disappearing with its line.
+// A price tag in the axis gutter. `arrow` points off-screen for a level the pane has scrolled past:
+// its tag pins to the edge instead of vanishing with its line.
 void gutter_tag(ImDrawList* dl, float gx0, float gx1, float y, const char* text, ImU32 bg, ImU32 fg,
                 int arrow = 0) {
     const ImVec2 size = ImGui::CalcTextSize(text);
@@ -248,11 +228,8 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
     const size_t n = in.count;
     const pc_candle& newest = in.candles[n - 1];
 
-    // --- pane geometry -----------------------------------------------------------------
-    // The gutter is sized from a real price at this asset's precision, not from the widest
-    // label currently on screen: a width that tracked the live labels would breathe by a few
-    // pixels every time the price crossed a digit boundary, and the whole plot would shift
-    // with it. Padding follows TradingView's axis metrics, scaled to this font.
+    // The gutter is sized from a price at this asset's precision, not from the labels on screen, so
+    // the plot does not shift as digits change.
     char probe[48];
     format_px(newest.c > 0 ? newest.c : in.candles[0].c, in.sz_decimals, probe, sizeof(probe));
     const float gutter_w = std::max(46.0F, ImGui::CalcTextSize(probe).x + 24.0F);
@@ -281,10 +258,8 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
         s.scroll_t0 = -1.0;
     }
 
-    // --- what has printed since the last frame ------------------------------------------
-    // Counted by looking the previous newest bar back up rather than by differencing `count`:
-    // the series is a fixed-capacity ring, so once it is full a new bar leaves the count
-    // unchanged and shifts every index down by one instead.
+    // How many bars have printed since the last frame, found by looking the previous newest bar
+    // back up: once the series' ring is full its count no longer changes.
     size_t added = 0;
     if (s.last_open_ms != 0 && newest.open_ms > s.last_open_ms) {
         size_t lo = 0;
@@ -300,9 +275,8 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
             added = (n - 1) - lo;
     }
     s.last_open_ms = newest.open_ms;
-    // The offset is measured from the newest bar, so a new bar slides the window forward on its
-    // own -- which is exactly what you want while the live edge is on screen. Scrolled back
-    // into history it is not: compensate, and the bars under the cursor stay put.
+    // The offset is measured from the newest bar, so the window follows a live market. Scrolled
+    // back into history, compensate so the bars under the cursor stay put.
     if (added > 0 && !s.last_bar_visible)
         s.right_offset -= static_cast<double>(added);
 
@@ -346,18 +320,14 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
     if (any_input)
         s.scroll_t0 = -1.0;  // the user took the wheel back
 
-    // The price a pixel sat at when it was clicked. s.price_lo/hi still hold the range this
-    // frame started with, which is the one the user was looking at when they pressed -- the
-    // committed range further down is a frame too late to answer that question.
+    // The price under a pixel, in the range the user was looking at when they pressed.
     auto price_under = [&](float py) {
         return frac_price(static_cast<double>(y1 - py) / static_cast<double>(plot_h), s.price_lo,
                           s.price_hi, s.log_price);
     };
 
-    // --- the ruler ---------------------------------------------------------------------
-    // Shift+click (or the armed toolbar button) starts a measurement; the box then follows the
-    // cursor with no button held, and a second click pins it. Dragging and releasing still
-    // works too, for hands that expect it.
+    // The ruler: shift+click (or the armed toolbar button) starts a measurement, the box follows
+    // the cursor, and a second click or the end of a drag pins it.
     ChartMeasure& ruler = s.measure;
     if (plot_activated) {
         if (ruler.dragging) {
@@ -377,10 +347,8 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
     }
     if (ruler.dragging) {
         ruler.to_index = static_cast<long>(std::llround(bar_under(io.MousePos.x)));
-        ruler.to_price = static_cast<Px>(
-            std::llround(price_under(io.MousePos.y) * static_cast<double>(kScale)));
-        // A real drag (past the same 4px threshold panning uses) ends on release; a plain
-        // click leaves the box following the cursor until the next click.
+        ruler.to_price =
+            static_cast<Px>(std::llround(price_under(io.MousePos.y) * static_cast<double>(kScale)));
         if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
             io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] > 16.0F) {
             ruler.dragging = false;
@@ -393,17 +361,14 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
         ruler.dragging = false;
     }
 
-    // Wheel zooms the time axis about the bar under the cursor, TradingView's default. It never
-    // touches price: the price axis re-fits, or it is locked, and either way the wheel scaling
-    // both at once is the thing that makes a naive plot feel unlike a chart.
+    // The wheel zooms time about the bar under the cursor. It never touches price.
     if (plot_hovered && io.MouseWheel != 0.0F && !io.KeyShift) {
         const double anchor = bar_under(io.MousePos.x);
         s.bar_spacing = std::clamp(s.bar_spacing * std::pow(kZoomPerNotch, io.MouseWheel),
                                    kMinBarSpacing, kMaxBarSpacing);
         s.right_offset += anchor - bar_under(io.MousePos.x);
     }
-    // Horizontal wheel (and shift+wheel) pans -- a trackpad's second axis, and TradingView's
-    // shift+wheel shortcut, land on the same behaviour.
+    // Horizontal wheel and shift+wheel pan.
     const float pan_wheel = io.MouseWheelH + (io.KeyShift ? io.MouseWheel : 0.0F);
     if (plot_hovered && pan_wheel != 0.0F)
         s.right_offset -= static_cast<double>(pan_wheel) * 3.0;
@@ -411,9 +376,8 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
     if (plot_active && !ruler.dragging && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 4.0F)) {
         if (io.MouseDelta.x != 0.0F)
             s.right_offset -= static_cast<double>(io.MouseDelta.x / s.bar_spacing);
-        // Vertical drag pans price only once the axis has been locked. In auto mode the chart
-        // deliberately refuses to move vertically -- it is what stops a stray drag leaving a
-        // trader looking at empty space where the candles were.
+        // Vertical drag pans price only once the axis is manual; in auto mode a stray drag cannot
+        // lose the candles.
         if (io.MouseDelta.y != 0.0F && !s.auto_price) {
             const double d = static_cast<double>(io.MouseDelta.y) / static_cast<double>(plot_h);
             const double nlo = frac_price(d, s.price_lo, s.price_hi, s.log_price);
@@ -426,9 +390,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
     }
 
-    // The axes take the wheel too, each zooming its own scale. Without this the price scale is
-    // reachable only by dragging it, which is not where a hand goes first -- and until it has
-    // been touched at all, auto-fit means a vertical drag in the pane does nothing either.
+    // The axes take the wheel too, each zooming its own scale.
     if (price_axis_hovered && io.MouseWheel != 0.0F) {
         s.auto_price = false;
         double lo = s.price_lo;
@@ -446,10 +408,9 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
                                    kMinBarSpacing, kMaxBarSpacing);
     }
 
-    // Dragging the price axis scales it about the pane's centre and LOCKS auto-fit off -- that
-    // second half is the important one, since without it the fit would undo the drag on the
-    // next frame and the axis would feel nailed down. The (h-1)*0.2 term is TradingView's
-    // softener: without it the gain runs away as the cursor approaches the pane edge.
+    // Dragging the price axis scales it about the pane's centre and turns auto-fit off, or the fit
+    // would undo the drag on the next frame. The softening term keeps the gain bounded near the
+    // pane's edge.
     if (price_axis_start) {
         s.drag_price_lo = s.price_lo;
         s.drag_price_hi = s.price_hi;
@@ -475,8 +436,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
         }
     }
 
-    // Dragging the time axis scales bar spacing by how much closer to the right edge the cursor
-    // has come, so the right edge stays put and the chart opens out from under the mouse.
+    // Dragging the time axis scales bar spacing with the right edge held still.
     if (time_axis_start)
         s.drag_bar_spacing = s.bar_spacing;
     if (time_axis_active && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0F)) {
@@ -550,9 +510,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
         s.price_lo = s.log_price ? std::pow(10.0, na) : na;
         s.price_hi = s.log_price ? std::pow(10.0, nb) : nb;
     }
-    // A manual axis is scaled from a snapshot each drag, but nothing stops a trader dragging
-    // repeatedly, and the range compounds. Bound it well past any price the venue lists, so the
-    // tick generator is never handed a range it cannot put on the fixed-point grid.
+    // Repeated manual scaling compounds; keep the range inside what the fixed-point grid can label.
     constexpr double kPriceCeiling = 1.0e9;
     s.price_lo = std::clamp(s.price_lo, 1.0e-9, kPriceCeiling);
     s.price_hi = std::clamp(s.price_hi, 1.0e-9, kPriceCeiling);
@@ -574,15 +532,12 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_None);
     }
 
-    // --- grid ---------------------------------------------------------------------------
-    // Label spacing follows TradingView's own budget, scaled to this font: 2.5 line-heights
-    // between price labels, and (fontSize + 4) * 5 between time labels.
+    // Label spacing: 2.5 line heights between price labels, about five label widths between times.
     const int max_dp = 6 - static_cast<int>(std::min<uint8_t>(in.sz_decimals, 6));
     const PriceTicks pticks = price_ticks(tx.lo, tx.hi, plot_h, text_h * 2.5F, s.log_price, max_dp);
     const TimeTicks tticks =
         time_ticks(in.candles, i0, i1, in.interval_ms, s.bar_spacing, (text_h + 4.0F) * 5.0F);
-    // Only the heaviest boundary actually on screen reads as a heading; on a 5m chart that is
-    // the day, and the hours between it stay quiet.
+    // Only the heaviest boundary on screen reads as a heading.
     TimeTickWeight major = TimeTickWeight::Minor;
     for (int i = 0; i < tticks.count; ++i)
         major = std::max(major, tticks.ticks[i].weight);
@@ -662,8 +617,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
             dl->AddRectFilled(ImVec2(wick_x, y_hi), ImVec2(wick_x + 1.0F, y_lo), c);
             const float top = std::min(y_o, y_c);
             const float bottom = std::max(y_o, y_c);
-            // A doji has no body to fill; a hairline keeps it on the chart as a bar rather than
-            // as a gap in the row.
+            // A doji has no body; a hairline keeps it visible.
             if (bottom - top < 1.0F)
                 dl->AddRectFilled(ImVec2(left, top), ImVec2(right, top + 1.0F), c);
             else if (s.style == ChartStyle::Hollow && up)
@@ -686,8 +640,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
     TagSlot taken[kMaxLevels + 3];
     int taken_count = 0;
     const float tag_half = text_h * 0.5F + 3.0F;
-    // The crosshair's slot is reserved first: it is the label the mouse is actively asking for,
-    // so nothing else may paint over it.
+    // The crosshair's slot is reserved first: it is the label being asked for.
     if (crosshair)
         taken[taken_count++] = TagSlot{io.MousePos.y, tag_half};
 
@@ -699,16 +652,14 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
         const int arrow = y < y0 ? -1 : (y > y1 ? 1 : 0);
 
         if (arrow == 0) {
-            // The name chip sits at the rule's right-hand end, against the gutter, so a stack
-            // of resting orders reads as a column next to the axis instead of as text scattered
-            // over the candles.
+            // The name chip sits at the rule's right end, so resting orders read as a column by the
+            // axis.
             const ImVec2 size = ImGui::CalcTextSize(level.label);
             const float chip_right = x1 - 4.0F;
             const float chip_left = chip_right - size.x - 10.0F;
-            const float line_from = std::max(x0, x1 - plot_w * std::clamp(level.span, 0.05F, 1.0F));
             dl->PushClipRect(ImVec2(x0, y0), ImVec2(x1, y1), true);
-            dashed_h(dl, line_from, chip_left - 4.0F, y, col_of(level.color, 0.7F), level.thickness,
-                     6.0F, 6.0F);
+            dashed_h(dl, x0, chip_left - 4.0F, y, col_of(level.color, 0.7F), level.thickness, 6.0F,
+                     6.0F);
             if (level.label[0] != '\0') {
                 dl->AddRectFilled(ImVec2(chip_left, std::round(y - tag_half)),
                                   ImVec2(chip_right, std::round(y + tag_half)), col_of(level.color),
@@ -760,9 +711,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
             format_px(newest.c, in.sz_decimals, label, sizeof(label));
             gutter_tag(dl, x1, x1 + gutter_w, tag_y, label, col_of(tint), contrast_text(tint),
                        y < y0 ? -1 : (y > y1 ? 1 : 0));
-            // Time left in the bar, under its price, on a neutral chip so it reads as separate
-            // from the price rather than as part of it. A bar about to close is the difference
-            // between a signal and a wick that has not happened yet.
+            // Time left in the bar, on a neutral chip under its price.
             const uint64_t left = bar_seconds_left(newest.open_ms, in.interval_ms, in.now_ms);
             if (left > 0) {
                 char countdown[16];
@@ -810,8 +759,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
     }
 
     // --- the ruler ----------------------------------------------------------------------
-    // Drawn after the crosshair so its readout is never crossed by it. The box is translucent,
-    // so the candles and the crosshair still show through what is being measured.
+    // Drawn after the crosshair so its readout is never crossed by it.
     if (ruler.shown && ruler.from_price > 0 && ruler.to_price > 0) {
         const float ax = tx.x(static_cast<double>(ruler.from_index));
         const float bx = tx.x(static_cast<double>(ruler.to_index));
@@ -825,8 +773,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
             dl->PushClipRect(ImVec2(x0, y0), ImVec2(x1, y1), true);
             dl->AddRectFilled(ImVec2(lx, ty), ImVec2(rx, bottom), kMeasureFill);
             dl->AddRect(ImVec2(lx, ty), ImVec2(rx, bottom), kMeasureEdge);
-            // One arrow per axis, each running from the anchor to the end, so the direction of
-            // the move is readable without parsing the signs in the box above.
+            // One arrow per axis, from the anchor to the end, so the direction reads at a glance.
             arrow(dl, ImVec2((lx + rx) * 0.5F, ay), ImVec2((lx + rx) * 0.5F, by), kMeasureLine);
             arrow(dl, ImVec2(ax, (ty + bottom) * 0.5F), ImVec2(bx, (ty + bottom) * 0.5F),
                   kMeasureLine);
@@ -840,8 +787,8 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
                                                                     kScale / ruler.from_price)
                                              : 0,
                        2, pct_buf, sizeof(pct_buf));
-            // In ticks as well as in dollars: a move is sized against the instrument's own
-            // increment as often as against its price.
+            // In ticks too: a move is sized against the instrument's increment as often as its
+            // price.
             Px tick = kScale;
             for (int i = 0; i < max_dp; ++i)
                 tick /= 10;
@@ -876,8 +823,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
             const float box_h = text_h * 3.0F + 4.0F * 2.0F + kPadY * 2.0F;
             const float box_x = std::clamp((lx + rx) * 0.5F - box_w * 0.5F, x0 + 4.0F,
                                            std::max(x0 + 4.0F, x1 - box_w - 4.0F));
-            // Above the box by preference, below it when the measurement runs off the top --
-            // the readout must not leave the pane, whichever way the drag went.
+            // Above the box by preference, below it when that would leave the pane.
             float box_y = ty - box_h - 8.0F;
             if (box_y < y0 + 2.0F)
                 box_y = std::min(bottom + 8.0F, y1 - box_h - 2.0F);
@@ -889,7 +835,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
                 const float w = ImGui::CalcTextSize(lines[i]).x;
                 dl->AddText(ImVec2(std::round(box_x + (box_w - w) * 0.5F),
                                    std::round(box_y + kPadY + (text_h + 4.0F) * i)),
-                            IM_COL32_WHITE, lines[i]);
+                            IM_COL32(236, 238, 241, 255), lines[i]);
             }
             dl->PopClipRect();
         }
@@ -916,15 +862,22 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
         const ImU32 muted = col_of(kColorTextMuted);
         const char* keys[4] = {"O", "H", "L", "C"};
         const char* vals[4] = {o, h, l, c};
+        // Each value gets a slot as wide as the widest price in view, so the row does not
+        // shuffle as the crosshair moves from candle to candle or the last price ticks.
+        char widest[32];
+        format_px(static_cast<Px>(s.price_hi * static_cast<double>(kScale)), in.sz_decimals, widest,
+                  sizeof(widest));
+        float value_w = ImGui::CalcTextSize(widest).x;
+        for (const char* value : vals)
+            value_w = std::max(value_w, ImGui::CalcTextSize(value).x);
         float lx = x0 + 10.0F;
         for (int i = 0; i < 4; ++i) {
             dl->AddText(ImVec2(lx, ly2), muted, keys[i]);
             lx += ImGui::CalcTextSize(keys[i]).x + 4.0F;
             dl->AddText(ImVec2(lx, ly2), tint, vals[i]);
-            lx += ImGui::CalcTextSize(vals[i]).x + 10.0F;
+            lx += value_w + 10.0F;
         }
-        // Change against the PREVIOUS close, not this bar's open: that is the number the venue
-        // and every other terminal quote, and on a gapped open the two differ.
+        // Change against the previous close, as the venue quotes it.
         const Px prev_close = li > 0 ? in.candles[li - 1].c : k.o;
         if (prev_close > 0) {
             char change[32];
@@ -934,10 +887,9 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
             char buf[40];
             std::snprintf(buf, sizeof(buf), "%s%s", k.c >= prev_close ? "+" : "", change);
             const ImU32 change_tint = k.c >= prev_close ? bull : bear;
-            if (lx < x1 - 80.0F) {
+            if (lx < x1 - 80.0F)
                 dl->AddText(ImVec2(lx, ly2), change_tint, buf);
-                lx += ImGui::CalcTextSize(buf).x + 12.0F;
-            }
+            lx += std::max(ImGui::CalcTextSize("+00.00%").x, ImGui::CalcTextSize(buf).x) + 12.0F;
         }
         char vol[24];
         format_compact(to_px(k.v), vol, sizeof(vol));
@@ -955,7 +907,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
         const bool pressed = ImGui::Button("##chart_realtime", ImVec2(kSize, kSize));
         const bool hovered = ImGui::IsItemHovered();
         const ImVec2 centre(pos.x + kSize * 0.5F, pos.y + kSize * 0.5F);
-        dl->AddCircleFilled(centre, kSize * 0.5F, IM_COL32(20, 34, 40, 235));
+        dl->AddCircleFilled(centre, kSize * 0.5F, col_of(kColorBgRaised, 0.92F));
         dl->AddCircle(centre, kSize * 0.5F, hovered ? col_of(kColorAccent) : kGrid);
         const ImU32 glyph = hovered ? col_of(kColorAccent) : col_of(kColorTextMuted);
         dl->AddTriangleFilled(ImVec2(centre.x - 5.0F, centre.y - 5.0F),
@@ -972,10 +924,7 @@ void draw_chart_widget(ChartState& s, const ChartInput& in) {
         }
     }
 
-    // --- price axis labels ------------------------------------------------------------
-    // Drawn last and only where nothing has claimed the strip. A gridline's own label sitting
-    // half-under the live price, a liquidation tag or the crosshair is worse than no label at
-    // all: the reader has to work out which of two overlapping numbers is the one they wanted.
+    // Price axis labels go last, and only where no tag has claimed the strip.
     for (int i = 0; i < pticks.count; ++i) {
         const float y = tx.y(to_px(pticks.values[i]));
         if (y < y0 + 2.0F || y > y1 - 2.0F || !slot_free(taken, taken_count, y, tag_half))

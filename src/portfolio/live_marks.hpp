@@ -6,13 +6,9 @@
 
 namespace pc::portfolio {
 
-// A `clearinghouseState` account snapshot re-marked to a price newer than the snapshot.
-//
-// The snapshot lands about every 4 s, but the Positions tab re-marks its rows from the live
-// `activeAssetCtx` mark on every frame. Printing the raw snapshot beside it meant the two
-// disagreed at the same instant -- Positions saying mark 78,869 / unrealized $935 while
-// Balances still carried mark 78,911 / unrealized $904, a ~$31 gap in account value that read
-// as "the Balances tab is not updating". Applying the same re-mark here keeps them together.
+// An account snapshot re-marked to a price newer than the snapshot. The Positions tab
+// re-marks the selected instrument's row from the live mark every frame; applying the same
+// move here keeps Balances in step with it instead of a few seconds behind.
 struct AccountMarks {
     Usd account_value{};
     Usd cross_account_value{};
@@ -27,21 +23,14 @@ inline AccountMarks account_marks(const pc_account& a) noexcept {
             a.total_ntl_pos, a.withdrawable,        a.cross_maintenance_margin};
 }
 
-// Moves `marks` from the snapshot mark implied by `p.position_value` to `live_mark`.
+// Moves `marks` from the mark implied by `p.position_value` to `live_mark`. Called for the
+// selected instrument's position only: no other position has a live mark.
+// `maintenance_rate_1e8` is the asset's rate (maintenance_rate_for_max_leverage).
 //
-// Only the instrument on screen has a live mark, so this is called for that position alone;
-// every other position's snapshot mark is still the venue's own and contributes nothing.
-// `maintenance_rate_1e8` is the position asset's rate (maintenance_rate_for_max_leverage).
-//
-// Cross and isolated are different accounting and must not share a branch:
-//
-//   cross     `marginUsed` is marked to market as position_value / leverage, and withdrawable
-//             is what equity has left once that requirement grows. Both move.
-//   isolated  `marginUsed` is the position's whole equity -- the venue reports
-//             `positionValue + rawUsd` with `rawUsd` fixed at entry (docs/03 §2) -- so it
-//             tracks the mark one-for-one rather than at 1/leverage. And the collateral is
-//             walled off: its PnL is not cross free cash, so `withdrawable` must not move at
-//             all, nor may `crossMarginSummary` / `crossMaintenanceMarginUsed`.
+// Cross and isolated are different accounting. Cross: `marginUsed` is position value over
+// leverage, and withdrawable is what equity has left once that requirement moves. Isolated:
+// `marginUsed` is the position's whole equity, so it tracks the mark one for one, and its
+// collateral is walled off, so withdrawable and the cross figures do not move at all.
 inline void apply_live_mark(AccountMarks& marks, const pc_position& p, Px live_mark,
                             Usd maintenance_rate_1e8) noexcept {
     const Qty abs_size = p.szi < 0 ? -p.szi : p.szi;

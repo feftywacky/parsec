@@ -1,16 +1,77 @@
-#include <imgui_internal.h>
-
 #include "ui/theme.hpp"
 
+#include <imgui_internal.h>  // tab bars and dock nodes, for draw_tab_underlines()
+
+#include <algorithm>
+#include <cstdlib>
+#include <initializer_list>
+
 namespace pc::ui {
+namespace {
+
+constexpr float kFontSize = 14.0F;
+
+// A text face, optionally with its digits taken from a second face. Columns of prices only
+// line up if every digit has the same width, which many proportional faces do not give.
+struct FontChoice {
+    const char* text;
+    unsigned text_face;  // index within a .ttc collection
+    const char* digits;  // null: the text face's own digits are already uniform
+};
+
+// In order of preference; the first one present on this machine is used.
+constexpr FontChoice kFonts[] = {
+    // macOS. Avenir Next Medium: one face throughout, with plain digits of uniform width.
+    {"/System/Library/Fonts/Avenir Next.ttc", 5, nullptr},
+    {"/System/Library/Fonts/SFNS.ttf", 0,
+     "/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts/SF-Mono-Regular.otf"},
+    // Linux.
+    {"/usr/share/fonts/truetype/inter/Inter-Regular.ttf", 0,
+     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"},
+    {"/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Regular.ttf", 0, nullptr},
+    {"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0, nullptr},
+    {"/usr/share/fonts/TTF/DejaVuSans.ttf", 0, nullptr},
+};
+
+bool try_font(const FontChoice& choice) {
+    static constexpr ImWchar kDigits[] = {'0', '9', 0};
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    ImFontConfig config;
+    config.FontNo = choice.text_face;
+    if (choice.digits != nullptr)
+        config.GlyphExcludeRanges = kDigits;
+    if (atlas->AddFontFromFileTTF(choice.text, kFontSize, &config) == nullptr)
+        return false;
+    if (choice.digits != nullptr) {
+        ImFontConfig merge;
+        merge.MergeMode = true;
+        atlas->AddFontFromFileTTF(choice.digits, kFontSize, &merge);
+    }
+    return true;
+}
+
+}  // namespace
+
+// Glyphs are rasterised at the display's pixel density by ImGui itself, so the size here is
+// in logical pixels. PARSEC_FONT=/path/to/font.ttf overrides the choice.
+void load_ui_font() {
+    if (const char* path = std::getenv("PARSEC_FONT"); path != nullptr && path[0] != '\0') {
+        if (try_font({path, 0, nullptr}))
+            return;
+    }
+    for (const FontChoice& choice : kFonts) {
+        if (try_font(choice))
+            return;
+    }
+    // Nothing found: ImGui falls back to its built-in bitmap font.
+}
 
 void apply_theme() {
     ImGui::StyleColorsDark();
-
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowRounding = 4.0F;
     style.FrameRounding = 3.0F;
-    style.PopupRounding = 3.0F;
+    style.PopupRounding = 4.0F;
     style.ScrollbarRounding = 3.0F;
     style.GrabRounding = 3.0F;
     style.TabRounding = 3.0F;
@@ -19,106 +80,123 @@ void apply_theme() {
     style.WindowPadding = ImVec2(8.0F, 8.0F);
     style.FramePadding = ImVec2(6.0F, 4.0F);
     style.ItemSpacing = ImVec2(6.0F, 4.0F);
+    style.WindowMenuButtonPosition = ImGuiDir_None;  // no docking menu arrow beside the tabs
 
-    // Interaction feedback is a translucent overlay on the single ground rather than a
-    // lighter surface colour, so "no other background shades" survives hover/active states.
+    // Hover and press are translucent overlays on the ground, not further surface colours.
+    constexpr ImVec4 kNone{0.0F, 0.0F, 0.0F, 0.0F};
     constexpr ImVec4 kHover{1.0F, 1.0F, 1.0F, 0.06F};
-    constexpr ImVec4 kActive{kColorAccent.x, kColorAccent.y, kColorAccent.z, 0.28F};
-    constexpr ImVec4 kBorder{0.145F, 0.212F, 0.235F, 1.00F};
+    constexpr ImVec4 kHoverStrong{1.0F, 1.0F, 1.0F, 0.11F};
+    constexpr ImVec4 kActive{kColorAccent.x, kColorAccent.y, kColorAccent.z, 0.30F};
 
     ImVec4* colors = style.Colors;
+    for (const ImGuiCol surface :
+         {ImGuiCol_WindowBg, ImGuiCol_ChildBg, ImGuiCol_TitleBg, ImGuiCol_TitleBgActive,
+          ImGuiCol_TitleBgCollapsed, ImGuiCol_MenuBarBg, ImGuiCol_ScrollbarBg, ImGuiCol_Tab,
+          ImGuiCol_TabSelected, ImGuiCol_TabDimmed, ImGuiCol_TabDimmedSelected,
+          ImGuiCol_DockingEmptyBg, ImGuiCol_TableHeaderBg})
+        colors[surface] = kColorBg;
+    for (const ImGuiCol line : {ImGuiCol_Border, ImGuiCol_Separator, ImGuiCol_SeparatorHovered,
+                                ImGuiCol_TableBorderStrong, ImGuiCol_TableBorderLight})
+        colors[line] = kColorBorder;
+    for (const ImGuiCol mark :
+         {ImGuiCol_CheckMark, ImGuiCol_SliderGrab, ImGuiCol_SliderGrabActive,
+          ImGuiCol_SeparatorActive, ImGuiCol_PlotLines, ImGuiCol_PlotHistogram, ImGuiCol_NavCursor})
+        colors[mark] = kColorAccent;
+    for (const ImGuiCol hover :
+         {ImGuiCol_FrameBgHovered, ImGuiCol_FrameBgActive, ImGuiCol_ButtonHovered, ImGuiCol_Header,
+          ImGuiCol_TabHovered, ImGuiCol_ResizeGripHovered})
+        colors[hover] = kHover;
+    for (const ImGuiCol press :
+         {ImGuiCol_ButtonActive, ImGuiCol_HeaderActive, ImGuiCol_ResizeGripActive,
+          ImGuiCol_DockingPreview, ImGuiCol_TextSelectedBg})
+        colors[press] = kActive;
+    // The selected tab is marked by draw_tab_underlines(), not by ImGui's overline; rows are
+    // not striped.
+    for (const ImGuiCol hidden : {ImGuiCol_TabSelectedOverline, ImGuiCol_TabDimmedSelectedOverline,
+                                  ImGuiCol_TableRowBg, ImGuiCol_TableRowBgAlt})
+        colors[hidden] = kNone;
     colors[ImGuiCol_Text] = kColorTextPrimary;
     colors[ImGuiCol_TextDisabled] = kColorTextMuted;
-    colors[ImGuiCol_WindowBg] = kColorBg;
-    colors[ImGuiCol_ChildBg] = kColorBg;
-    colors[ImGuiCol_PopupBg] = kColorBg;
-    colors[ImGuiCol_Border] = kBorder;
-    colors[ImGuiCol_FrameBg] = kColorBg;
-    colors[ImGuiCol_FrameBgHovered] = kHover;
-    colors[ImGuiCol_FrameBgActive] = kHover;
-    colors[ImGuiCol_TitleBg] = kColorBg;
-    colors[ImGuiCol_TitleBgActive] = kColorBg;
-    colors[ImGuiCol_TitleBgCollapsed] = kColorBg;
-    colors[ImGuiCol_MenuBarBg] = kColorBg;
-    colors[ImGuiCol_ScrollbarBg] = kColorBg;
-    colors[ImGuiCol_ScrollbarGrab] = ImVec4(1.0F, 1.0F, 1.0F, 0.10F);
+    colors[ImGuiCol_PopupBg] = kColorBgSunken;
+    colors[ImGuiCol_FrameBg] = kColorBgRaised;
+    colors[ImGuiCol_Button] = kColorBgRaised;
+    colors[ImGuiCol_HeaderHovered] = kHoverStrong;
+    colors[ImGuiCol_ScrollbarGrab] = kHoverStrong;
     colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.0F, 1.0F, 1.0F, 0.16F);
     colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(1.0F, 1.0F, 1.0F, 0.22F);
-    colors[ImGuiCol_CheckMark] = kColorAccent;
-    colors[ImGuiCol_SliderGrab] = kColorAccent;
-    colors[ImGuiCol_SliderGrabActive] = kColorAccent;
-    colors[ImGuiCol_Button] = kColorBg;
-    colors[ImGuiCol_ButtonHovered] = kHover;
-    colors[ImGuiCol_ButtonActive] = kActive;
-    colors[ImGuiCol_Header] = kHover;
-    colors[ImGuiCol_HeaderHovered] = ImVec4(1.0F, 1.0F, 1.0F, 0.10F);
-    colors[ImGuiCol_HeaderActive] = kActive;
-    colors[ImGuiCol_Separator] = kBorder;
-    colors[ImGuiCol_SeparatorHovered] = kBorder;
-    colors[ImGuiCol_SeparatorActive] = kColorAccent;
-    colors[ImGuiCol_ResizeGrip] = ImVec4(1.0F, 1.0F, 1.0F, 0.08F);
-    colors[ImGuiCol_ResizeGripHovered] = kHover;
-    colors[ImGuiCol_ResizeGripActive] = kActive;
-    colors[ImGuiCol_Tab] = kColorBg;
-    colors[ImGuiCol_TabHovered] = kHover;
-    colors[ImGuiCol_TabActive] = kColorBg;
-    colors[ImGuiCol_TabUnfocused] = kColorBg;
-    colors[ImGuiCol_TabUnfocusedActive] = kColorBg;
-    // The selected tab is marked by a green rule under the label (drawn in
-    // draw_tab_underlines), not by ImGui's default overline across the top edge.
-    colors[ImGuiCol_TabSelectedOverline] = ImVec4(0.0F, 0.0F, 0.0F, 0.0F);
-    colors[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0.0F, 0.0F, 0.0F, 0.0F);
-    colors[ImGuiCol_DockingPreview] = kActive;
-    colors[ImGuiCol_DockingEmptyBg] = kColorBg;
-    colors[ImGuiCol_PlotLines] = kColorAccent;
-    colors[ImGuiCol_PlotHistogram] = kColorAccent;
-    colors[ImGuiCol_TableHeaderBg] = kColorBg;
-    colors[ImGuiCol_TableBorderStrong] = kBorder;
-    colors[ImGuiCol_TableBorderLight] = kBorder;
-    colors[ImGuiCol_TableRowBg] = ImVec4(0.0F, 0.0F, 0.0F, 0.0F);
-    colors[ImGuiCol_TableRowBgAlt] = ImVec4(0.0F, 0.0F, 0.0F, 0.0F);
+    colors[ImGuiCol_ResizeGrip] = kHover;
+    colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0F, 0.0F, 0.0F, 0.45F);
 }
 
+float text_width(const char* sample) {
+    return ImGui::CalcTextSize(sample).x;
+}
 
-// Marks the selected tab of every visible tab bar with a green rule along its bottom edge.
-//
-// ImGui has no underline style for tabs -- its own selected-tab marker is the overline across
-// the top edge, which is switched off above. Run this once per frame after all panels have
-// been submitted: by then each tab bar's layout is final, so the selected tab's rect can be
-// read straight off it and the line appended to the host window's draw list (which already
-// holds the tab bar itself, so the line lands on top of it and under any popup).
+// Laid out the way ImGui lays out its own text, so a slot sits on the same baseline as the
+// labels and buttons beside it.
+void slot_text(float width, const ImVec4& color, const char* text, float align) {
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    if (window->SkipItems)
+        return;
+    const ImVec2 text_size = ImGui::CalcTextSize(text);
+    const ImVec2 size(std::max(width, text_size.x), text_size.y);
+    const ImVec2 pos(window->DC.CursorPos.x,
+                     window->DC.CursorPos.y + window->DC.CurrLineTextBaseOffset);
+    ImGui::ItemSize(size, 0.0F);
+    if (!ImGui::ItemAdd(ImRect(pos, ImVec2(pos.x + size.x, pos.y + size.y)), 0))
+        return;
+    window->DrawList->AddText(ImVec2(pos.x + (size.x - text_size.x) * align, pos.y),
+                              ImGui::GetColorU32(color), text);
+}
+
+void stat(const char* label, float value_width, const ImVec4& color, const char* value) {
+    ImGui::TextDisabled("%s", label);
+    ImGui::SameLine(0.0F, 6.0F);
+    slot_text(value_width, color, value);
+}
+
+void status_dot(const ImVec4& color) {
+    constexpr float kRadius = 3.5F;
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    if (window->SkipItems)
+        return;
+    const ImVec2 size(kRadius * 2.0F + 1.0F, ImGui::GetTextLineHeight());
+    const ImVec2 pos(window->DC.CursorPos.x,
+                     window->DC.CursorPos.y + window->DC.CurrLineTextBaseOffset);
+    ImGui::ItemSize(size, 0.0F);
+    if (!ImGui::ItemAdd(ImRect(pos, ImVec2(pos.x + size.x, pos.y + size.y)), 0))
+        return;
+    window->DrawList->AddCircleFilled(ImVec2(pos.x + size.x * 0.5F, pos.y + size.y * 0.5F + 0.5F),
+                                      kRadius, ImGui::GetColorU32(color), 16);
+}
+
+// ImGui has no underline style for tabs, so the rule is drawn here once every tab bar's
+// layout for the frame is final.
 void draw_tab_underlines() {
     ImGuiContext& g = *ImGui::GetCurrentContext();
-    const ImU32 col = ImGui::GetColorU32(kColorAccent);
-
-    auto underline = [&](ImGuiTabBar* tab_bar) {
-        if (tab_bar == nullptr || tab_bar->CurrFrameVisible != g.FrameCount ||
-            tab_bar->Window == nullptr)
+    const ImU32 color = ImGui::GetColorU32(kColorAccent);
+    const auto underline = [&](ImGuiTabBar* bar) {
+        if (bar == nullptr || bar->CurrFrameVisible != g.FrameCount || bar->Window == nullptr)
             return;
-        const ImGuiTabItem* tab = ImGui::TabBarFindTabByID(tab_bar, tab_bar->SelectedTabId);
+        const ImGuiTabItem* tab = ImGui::TabBarFindTabByID(bar, bar->SelectedTabId);
         if (tab == nullptr || tab->Width <= 0.0F)
             return;
-
-        const float x0 = tab_bar->BarRect.Min.x + tab->Offset - tab_bar->ScrollingAnim;
-        const float x1 = x0 + tab->Width;
-        const float y = tab_bar->BarRect.Max.y - 1.0F;
-
-        ImDrawList* dl = tab_bar->Window->DrawList;
-        dl->PushClipRect(ImVec2(tab_bar->BarRect.Min.x, tab_bar->BarRect.Min.y),
-                         ImVec2(tab_bar->BarRect.Max.x, tab_bar->BarRect.Max.y + 2.0F), true);
-        dl->AddLine(ImVec2(x0, y), ImVec2(x1, y), col, 1.0F);
+        const float x0 = bar->BarRect.Min.x + tab->Offset - bar->ScrollingAnim;
+        const float y = bar->BarRect.Max.y - 1.0F;
+        ImDrawList* dl = bar->Window->DrawList;
+        dl->PushClipRect(bar->BarRect.Min, ImVec2(bar->BarRect.Max.x, bar->BarRect.Max.y + 2.0F),
+                         true);
+        dl->AddLine(ImVec2(x0, y), ImVec2(x0 + tab->Width, y), color, 1.0F);
         dl->PopClipRect();
     };
-
-    // Plain tab bars (BeginTabBar) live in the context pool...
+    // Tab bars made with BeginTabBar live in the context's pool; a docked panel's tabs belong
+    // to its dock node instead.
     for (int n = 0; n < g.TabBars.GetMapSize(); n++)
         underline(g.TabBars.TryGetMapData(n));
-
-    // ...while a docked panel's tabs belong to its dock node, which owns its tab bar
-    // privately and never registers it in that pool.
-    for (int n = 0; n < g.DockContext.Nodes.Data.Size; n++)
+    for (int n = 0; n < g.DockContext.Nodes.Data.Size; n++) {
         if (auto* node = static_cast<ImGuiDockNode*>(g.DockContext.Nodes.Data[n].val_p))
             underline(node->TabBar);
+    }
 }
 
 }  // namespace pc::ui

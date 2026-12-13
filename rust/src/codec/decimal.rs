@@ -1,231 +1,112 @@
-use thiserror::Error;
+//! Fixed-point decimals at 1e8, the scale shared with the C++ core.
 pub const SCALE: i64 = 100_000_000;
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum DecimalError {
-    #[error("empty decimal")]
-    Empty,
-    #[error("invalid decimal")]
-    Invalid,
-    #[error("more than 8 fractional places")]
-    Precision,
-    #[error("out of range")]
-    Range,
-}
-pub fn parse_scaled(input: &str) -> Result<i64, DecimalError> {
+
+/// Parses a decimal string to 1e8 fixed point. Digits past the 8th are rounded half away from
+/// zero (the venue sends some statistics with 10); anything that is not a plain decimal, or
+/// does not fit, is `None`.
+pub fn parse_scaled(input: &str) -> Option<i64> {
     let s = input.trim();
-    if s.is_empty() {
-        return Err(DecimalError::Empty);
-    }
     let (negative, rest) = match s.strip_prefix('-') {
-        Some(v) => (true, v),
-        None => match s.strip_prefix('+') {
-            Some(v) => (false, v),
-            None => (false, s),
-        },
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
-    let (whole, fraction) = match rest.split_once('.') {
-        Some((a, b)) if !b.contains('.') => (a, b),
-        Some(_) => return Err(DecimalError::Invalid),
-        None => (rest, ""),
-    };
-    if whole.is_empty() && fraction.is_empty()
-        || !whole.bytes().all(|c| c.is_ascii_digit())
-        || !fraction.bytes().all(|c| c.is_ascii_digit())
-    {
-        return Err(DecimalError::Invalid);
+    let (whole, fraction) = rest.split_once('.').unwrap_or((rest, ""));
+    let digits = |text: &str| text.bytes().all(|c| c.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) {
+        return None;
     }
-    if fraction.len() > 8 {
-        return Err(DecimalError::Precision);
-    }
-    let integer = if whole.is_empty() {
-        0
-    } else {
-        whole.parse::<i64>().map_err(|_| DecimalError::Range)?
-    };
-    let frac = if fraction.is_empty() {
-        0
-    } else {
-        fraction.parse::<i64>().map_err(|_| DecimalError::Range)?
-            * 10_i64.pow((8 - fraction.len()) as u32)
-    };
-    let total = integer
-        .checked_mul(SCALE)
-        .and_then(|x| x.checked_add(frac))
-        .ok_or(DecimalError::Range)?;
-    Ok(if negative && total != 0 {
-        -total
-    } else {
-        total
-    })
-}
-/// Parse a decimal string into an `i64` at 1e8 scale **for display-only statistics
-/// fields only** — never for anything that can reach an order (`px`, `sz`). Those must
-/// go through [`parse_scaled`], which rejects extra precision rather than losing it.
-///
-/// The venue sends `funding`, `openInterest`, `dayNtlVlm`, `premium` and `dayBaseVlm`
-/// with up to 10 fractional digits (`docs/09-measurements.md` §2) — more precision than
-/// parsec's 1e8 scale can hold. Losing the 9th/10th decimal place on a statistics field
-/// is meaningless at display resolution, so this entry point rounds half-away-from-zero
-/// at the 8th decimal instead of erroring. `parse_scaled`'s strict rejection stays
-/// unchanged and is still the only parser used anywhere an order can be reached.
-pub fn parse_scaled_stat_rounded(input: &str) -> Result<i64, DecimalError> {
-    let s = input.trim();
-    if s.is_empty() {
-        return Err(DecimalError::Empty);
-    }
-    let (negative, rest) = match s.strip_prefix('-') {
-        Some(v) => (true, v),
-        None => match s.strip_prefix('+') {
-            Some(v) => (false, v),
-            None => (false, s),
-        },
-    };
-    let (whole, fraction) = match rest.split_once('.') {
-        Some((a, b)) if !b.contains('.') => (a, b),
-        Some(_) => return Err(DecimalError::Invalid),
-        None => (rest, ""),
-    };
-    if whole.is_empty() && fraction.is_empty()
-        || !whole.bytes().all(|c| c.is_ascii_digit())
-        || !fraction.bytes().all(|c| c.is_ascii_digit())
-    {
-        return Err(DecimalError::Invalid);
-    }
-    let mut integer: i64 = if whole.is_empty() {
-        0
-    } else {
-        whole.parse::<i64>().map_err(|_| DecimalError::Range)?
-    };
-    let kept: &str = if fraction.len() > 8 {
-        &fraction[..8]
-    } else {
-        fraction
-    };
+    let mut integer: i64 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+    let kept = &fraction[..fraction.len().min(8)];
     let mut frac: i64 = if kept.is_empty() {
         0
     } else {
-        kept.parse::<i64>().map_err(|_| DecimalError::Range)? * 10_i64.pow((8 - kept.len()) as u32)
+        kept.parse::<i64>().ok()? * 10_i64.pow((8 - kept.len()) as u32)
     };
-    // Round half-away-from-zero: only the first excess digit needs inspecting, since
-    // any digit >= 5 there means the true value is at or past the halfway point
-    // regardless of what follows it.
-    if let Some(round_digit) = fraction.as_bytes().get(8) {
-        if *round_digit >= b'5' {
-            frac += 1;
-            if frac == SCALE {
-                frac = 0;
-                integer = integer.checked_add(1).ok_or(DecimalError::Range)?;
-            }
+    if fraction.as_bytes().get(8).is_some_and(|digit| *digit >= b'5') {
+        frac += 1;
+        if frac == SCALE {
+            frac = 0;
+            integer = integer.checked_add(1)?;
         }
     }
-    let total = integer
-        .checked_mul(SCALE)
-        .and_then(|x| x.checked_add(frac))
-        .ok_or(DecimalError::Range)?;
-    Ok(if negative && total != 0 {
-        -total
-    } else {
-        total
-    })
+    let total = integer.checked_mul(SCALE)?.checked_add(frac)?;
+    Some(if negative { -total } else { total })
 }
+
+/// `parse_scaled`, with 0 for anything unparseable -- for display values off the wire.
+pub fn scaled(input: &str) -> i64 {
+    parse_scaled(input).unwrap_or(0)
+}
+
+/// The shortest decimal string for a 1e8 value. Trailing zeros are stripped because the venue
+/// hashes the string form: "1900.50" and "1900.5" sign differently.
 pub fn scaled_to_string(value: i64) -> String {
-    let negative = value < 0;
+    let sign = if value < 0 { "-" } else { "" };
     let magnitude = value.unsigned_abs();
-    let whole = magnitude / SCALE as u64;
-    let frac = magnitude % SCALE as u64;
+    let (whole, frac) = (magnitude / SCALE as u64, magnitude % SCALE as u64);
     if frac == 0 {
-        return format!("{}{}", if negative { "-" } else { "" }, whole);
+        return format!("{sign}{whole}");
     }
-    let mut f = format!("{:08}", frac);
-    while f.ends_with('0') {
-        f.pop();
-    }
-    format!("{}{}.{}", if negative { "-" } else { "" }, whole, f)
+    let digits = format!("{frac:08}");
+    format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn round_trip() {
-        for (s, v) in [
-            ("113377.0", 11337700000000),
+    fn parses_and_round_trips() {
+        for (text, value) in [
+            ("113377.0", 11_337_700_000_000),
             ("0", 0),
             ("-0", 0),
             ("0.00001", 1000),
-            ("-1.2", -120000000),
+            ("-1.2", -120_000_000),
+            (".5", 50_000_000),
+            ("+7", 700_000_000),
         ] {
-            assert_eq!(parse_scaled(s), Ok(v));
-            assert_eq!(parse_scaled(&scaled_to_string(v)), Ok(v));
+            assert_eq!(parse_scaled(text), Some(value));
+            assert_eq!(parse_scaled(&scaled_to_string(value)), Some(value));
         }
+        assert_eq!(scaled_to_string(190_050_000_000), "1900.5");
     }
+
     #[test]
-    fn rejects_truncation() {
-        assert_eq!(parse_scaled("0.000000001"), Err(DecimalError::Precision));
+    fn rounds_past_the_eighth_decimal_half_away_from_zero() {
+        // Real 10-decimal statistics off the wire.
+        assert_eq!(parse_scaled("0.0000189066"), Some(1891));
+        assert_eq!(parse_scaled("368211.7243199999"), Some(36_821_172_432_000));
+        assert_eq!(parse_scaled("0.000000004"), Some(0));
+        assert_eq!(parse_scaled("-0.000000005"), Some(-1));
+        assert_eq!(parse_scaled("0.999999995"), Some(100_000_000));
     }
+
     #[test]
-    fn stat_rounded_matches_strict_parser_within_8_decimals() {
-        for (s, v) in [
-            ("113377.0", 11337700000000),
-            ("0", 0),
-            ("-0", 0),
-            ("0.00001", 1000),
-            ("-1.2", -120000000),
-        ] {
-            assert_eq!(parse_scaled_stat_rounded(s), Ok(v));
+    fn rejects_garbage_and_overflow() {
+        for text in ["", "-", ".", "1.2.3", "1e5", "abc", "99999999999999999999"] {
+            assert_eq!(parse_scaled(text), None, "{text:?}");
         }
+        assert_eq!(scaled("not-a-number"), 0);
     }
+
     #[test]
-    fn stat_rounded_handles_the_real_10_decimal_wire_values() {
-        // From tests/fixtures/info/ctxs.json's activeAssetCtx entry — real wire data,
-        // 10 fractional digits, exactly the case that made `number()` silently
-        // collapse funding/OI/volume to zero (docs/09 §2).
-        assert_eq!(parse_scaled_stat_rounded("0.0000189066"), Ok(1891));
-        assert_eq!(parse_scaled_stat_rounded("6559.18"), Ok(655918000000));
-        assert_eq!(
-            parse_scaled_stat_rounded("368211.7243199999"),
-            Ok(36821172432000)
-        );
-        assert_eq!(parse_scaled_stat_rounded("0.0010074904"), Ok(100749));
-        assert_eq!(parse_scaled_stat_rounded("4255.99"), Ok(425599000000));
-    }
-    #[test]
-    fn stat_rounded_rounds_half_away_from_zero() {
-        assert_eq!(parse_scaled_stat_rounded("0.000000005"), Ok(1)); // rounds up to 1e-8
-        assert_eq!(parse_scaled_stat_rounded("0.000000004"), Ok(0)); // rounds down
-        assert_eq!(parse_scaled_stat_rounded("-0.000000005"), Ok(-1));
-        assert_eq!(parse_scaled_stat_rounded("0.999999995"), Ok(100000000)); // carries into whole part
-    }
-    #[test]
-    fn stat_rounded_still_rejects_garbage() {
-        assert_eq!(parse_scaled_stat_rounded(""), Err(DecimalError::Empty));
-        assert_eq!(
-            parse_scaled_stat_rounded("not-a-number"),
-            Err(DecimalError::Invalid)
-        );
-    }
-    /// Deterministic fuzz per docs/04 §4 ("Fuzz it") — a small xorshift PRNG generates
-    /// varied decimal-ish strings and checks the invariants that must hold no matter
-    /// what garbage arrives off the wire: never panics, and every `Ok` round-trips
-    /// through `scaled_to_string` back to an equal value.
-    #[test]
-    fn fuzz_parse_scaled_never_panics_and_round_trips() {
-        let mut state: u64 = 0x9E3779B97F4A7C15;
+    fn fuzz_never_panics_and_round_trips() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next = || {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             state
         };
-        let alphabet: &[u8] = b"0123456789.-+ ";
+        let alphabet = b"0123456789.-+ ";
         for _ in 0..20_000 {
-            let len = (next() % 24) as usize;
-            let s: String = (0..len)
+            let text: String = (0..next() % 24)
                 .map(|_| alphabet[(next() % alphabet.len() as u64) as usize] as char)
                 .collect();
-            if let Ok(v) = parse_scaled(&s) {
-                assert_eq!(parse_scaled(&scaled_to_string(v)), Ok(v));
-            } // rejection is fine; panicking is not
-            let _ = parse_scaled_stat_rounded(&s); // must not panic either
+            if let Some(value) = parse_scaled(&text) {
+                assert_eq!(parse_scaled(&scaled_to_string(value)), Some(value));
+            }
         }
     }
 }

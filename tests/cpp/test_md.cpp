@@ -1,295 +1,301 @@
 #include <doctest/doctest.h>
 
 #include "md/candle_series.hpp"
+#include "md/feed_clock.hpp"
 #include "md/l2_book.hpp"
 #include "md/market_store.hpp"
-#include "md/staleness.hpp"
 #include "parsec/parsec.h"
 
-TEST_CASE("L2Book::sweep reports unfilled remainder when the book is too thin") {
+using namespace pc;
+using namespace pc::md;
+
+namespace {
+
+pc_candle bar(uint64_t open_ms, Px close = 0, uint32_t trades = 0) {
+    pc_candle c{};
+    c.open_ms = open_ms;
+    c.c = close;
+    c.n = trades;
+    c.interval = PC_IV_1M;
+    return c;
+}
+
+pc_event market_event(uint16_t kind, uint32_t asset, uint16_t flags = 0) {
+    pc_event e{};
+    e.kind = kind;
+    e.asset = asset;
+    e.flags = flags;
+    e.exch_time_ms = 1000;
+    return e;
+}
+
+}  // namespace
+
+TEST_CASE("L2Book::sweep reports the unfilled remainder when the book is too thin") {
     pc_l2 update{};
-    update.n_bid = 0;
     update.n_ask = 1;
-    update.asks[0] = {10000000000LL, 100000000, 1, 0};  // only 1.0 unit offered
-    pc::md::L2Book book;
-    book.apply(update, 1, 2);
-
-    const auto fill = book.sweep(pc::Side::Buy, 300000000);  // ask for 3.0
-    CHECK(fill.filled == 100000000);
-    CHECK(fill.unfilled == 200000000);
-}
-
-TEST_CASE("L2Book exposes exch_time_ms for staleness checks") {
-    pc_l2 update{};
-    pc::md::L2Book book;
-    book.apply(update, 12345, 0);
+    update.asks[0] = {100 * kScale, 1 * kScale};
+    L2Book book;
+    book.apply(update, 12345, 2);
     CHECK(book.exch_time_ms() == 12345);
+
+    const auto fill = book.sweep(Side::Buy, 3 * kScale);
+    CHECK(fill.filled == 1 * kScale);
+    CHECK(fill.unfilled == 2 * kScale);
 }
 
-TEST_CASE("CandleSeries::backfill merges history and keeps live data on overlap") {
-    pc::md::CandleSeries series;
-    pc_candle live{};
-    live.open_ms = 300;
-    live.c = 42;
-    series.apply(live);  // simulates a live tick that already arrived
+TEST_CASE("CandleSeries::apply replaces a recent bar and drops one that is out of order") {
+    CandleSeries series;
+    series.apply(bar(1000, 1));
+    series.apply(bar(2000, 2));
+    series.apply(bar(3000, 3));
+    // The stream can close out the previous bar just after the next one has opened.
+    series.apply(bar(2000, 22));
+    REQUIRE(series.size() == 3);
+    CHECK(series.at(1).c == 22);
+    CHECK(series.at(2).c == 3);
+    // A bar from before anything held is not appended after newer ones.
+    series.apply(bar(500, 9));
+    REQUIRE(series.size() == 3);
+    CHECK(series.at(0).open_ms == 1000);
+    CHECK(series.at(2).open_ms == 3000);
+}
 
-    pc_candle history[3]{};
-    history[0].open_ms = 100;
-    history[1].open_ms = 200;
-    history[2].open_ms = 300;  // overlaps the live candle -- must be ignored, not overwrite it
-    history[2].c = 999;
+TEST_CASE("CandleSeries::backfill merges history, and a tie keeps the bar already held") {
+    CandleSeries series;
+    series.apply(bar(300, 42));  // a live bar that arrived before the history did
+
+    const pc_candle history[] = {bar(100), bar(200), bar(300, 999)};
     series.backfill(history, 3);
 
     REQUIRE(series.size() == 3);
     CHECK(series.at(0).open_ms == 100);
     CHECK(series.at(1).open_ms == 200);
     CHECK(series.at(2).open_ms == 300);
-    CHECK(series.at(2).c == 42);  // untouched by the overlapping backfill entry
+    CHECK(series.at(2).c == 42);
 }
 
-TEST_CASE("CandleSeries::backfill fills the interior hole a disconnect leaves") {
-    // The laptop-sleep path. The socket drops mid-session, the candle stream resumes at the
-    // present, and apply() appends that live bar straight after the pre-sleep one -- leaving a
-    // hole whose bars are all NEWER than the oldest cached bar. The reconnect re-fetch spans
-    // the hole, and merging it (rather than only prepending strictly-older bars) is what
-    // actually renders the missing candles.
-    pc::md::CandleSeries series;
-    pc_candle bar{};
-    bar.open_ms = 1000;
-    bar.c = 7;
-    series.apply(bar);
-    bar.open_ms = 5000;  // first bar after waking up
-    bar.c = 9;
-    series.apply(bar);
-    REQUIRE(series.size() == 2);
+TEST_CASE("CandleSeries::backfill keeps whichever copy of a bar has seen more trades") {
+    CandleSeries series;
+    series.apply(bar(100, 1, 50));  // cut short by a disconnect
+    series.apply(bar(200, 2, 80));  // still live, ahead of the snapshot
+    const pc_candle history[] = {bar(100, 11, 70), bar(200, 22, 60)};
+    series.backfill(history, 2);
 
-    pc_candle refetch[5]{};
-    for (size_t k = 0; k < 5; ++k)
-        refetch[k].open_ms = 1000 * (k + 1);
-    refetch[4].c = 999;  // stale REST copy of the live bar
+    REQUIRE(series.size() == 2);
+    CHECK(series.at(0).c == 11);  // the venue's completed bar replaces the partial one
+    CHECK(series.at(1).c == 2);   // the live bar outranks the snapshot's older copy
+}
+
+TEST_CASE("CandleSeries::backfill fills the hole a disconnect leaves") {
+    // The socket drops, the stream resumes at the present, and the live bar is appended
+    // straight after the last one from before: a hole whose bars are all newer than the
+    // oldest bar held. The re-fetch after reconnecting spans it.
+    CandleSeries series;
+    series.apply(bar(1000, 7));
+    series.apply(bar(5000, 9));
+
+    pc_candle refetch[5];
+    for (uint64_t k = 0; k < 5; ++k)
+        refetch[k] = bar(1000 * (k + 1), 999);
     series.backfill(refetch, 5);
 
     REQUIRE(series.size() == 5);
-    for (size_t k = 0; k < 5; ++k)
+    for (uint64_t k = 0; k < 5; ++k)
         CHECK(series.at(k).open_ms == 1000 * (k + 1));
-    CHECK(series.at(0).c == 7);  // cached bars win on overlap...
-    CHECK(series.at(4).c == 9);  // ...at both ends of the hole
+    CHECK(series.at(0).c == 7);
+    CHECK(series.at(2).c == 999);
+    CHECK(series.at(4).c == 9);
 }
 
-TEST_CASE("CandleSeries::clear lets a re-fetch land after the series is abandoned") {
-    // The coin-switch path. Bars cached from before the unsubscribe describe a different
-    // instrument, so merging the next snapshot into them would splice two coins' candles into
-    // one series. clear() is what makes the return a genuine cold start.
-    pc::md::CandleSeries series;
-    pc_candle stale{};
-    stale.open_ms = 1000;  // cached just before the coin was switched away
-    stale.c = 42;
-    series.apply(stale);
-
-    pc_candle refetch[3]{};
-    refetch[0].open_ms = 2000;
-    refetch[1].open_ms = 3000;
-    refetch[2].open_ms = 4000;
-
+TEST_CASE("CandleSeries::clear starts the series over") {
+    CandleSeries series;
+    series.apply(bar(1000, 42));
     series.clear();
     CHECK(series.size() == 0);
+
+    series.apply(bar(5000, 7));
+    REQUIRE(series.size() == 1);
+    CHECK(series.at(0).open_ms == 5000);
+    pc_candle out[4]{};
+    CHECK(series.copy_recent(out, 4) == 1);
+    CHECK(out[0].c == 7);
+
+    series.clear();
+    const pc_candle refetch[] = {bar(2000), bar(3000), bar(4000)};
     series.backfill(refetch, 3);
     REQUIRE(series.size() == 3);
     CHECK(series.at(0).open_ms == 2000);
     CHECK(series.at(2).open_ms == 4000);
 }
 
-TEST_CASE("CandleSeries::clear leaves the series usable for appends") {
-    pc::md::CandleSeries series;
-    pc_candle bar{};
-    bar.open_ms = 1000;
-    series.apply(bar);
-    series.clear();
-
-    // first_/size_ must both be reset, not just size_ -- otherwise the ring appends at a
-    // stale offset and at(0) reads a slot the writer never touched.
-    bar.open_ms = 5000;
-    bar.c = 7;
-    series.apply(bar);
-    REQUIRE(series.size() == 1);
-    CHECK(series.at(0).open_ms == 5000);
-    CHECK(series.at(0).c == 7);
-
+TEST_CASE("CandleSeries::copy_recent returns the newest window, oldest first") {
+    CandleSeries series;
+    for (uint64_t i = 0; i < 10; ++i)
+        series.apply(bar(i, static_cast<Px>(i)));
     pc_candle out[4]{};
-    CHECK(series.copy_recent(out, 4) == 1);
-    CHECK(out[0].open_ms == 5000);
-}
-
-TEST_CASE("CandleSeries::copy_recent returns the newest window without tearing") {
-    pc::md::CandleSeries series;
-    for (uint64_t i = 0; i < 10; ++i) {
-        pc_candle c{};
-        c.open_ms = i;
-        c.c = static_cast<pc::Px>(i);
-        series.apply(c);
-    }
-    pc_candle out[4]{};
-    const auto n = series.copy_recent(out, 4);
-    REQUIRE(n == 4);
+    REQUIRE(series.copy_recent(out, 4) == 4);
     CHECK(out[0].open_ms == 6);
     CHECK(out[3].open_ms == 9);
 }
 
-TEST_CASE("MarketStore handles PC_ASSET_NONE and out-of-range indices without UB") {
-    pc::md::MarketStore store;
+// The venue serves no candles below one minute, so those series are folded from prints.
+
+TEST_CASE("CandleSeries::fold_trade builds OHLCV buckets from prints") {
+    CandleSeries series;
+    series.fold_trade(100 * kScale, 2 * kScale, 10'000, 1000, PC_IV_1S);
+    series.fold_trade(105 * kScale, 1 * kScale, 10'400, 1000, PC_IV_1S);
+    series.fold_trade(95 * kScale, 3 * kScale, 10'900, 1000, PC_IV_1S);
+
+    REQUIRE(series.size() == 1);
+    const pc_candle& b = series.at(0);
+    CHECK(b.open_ms == 10'000);
+    CHECK(b.close_ms == 10'999);
+    CHECK(b.o == 100 * kScale);
+    CHECK(b.h == 105 * kScale);
+    CHECK(b.l == 95 * kScale);
+    CHECK(b.c == 95 * kScale);
+    CHECK(b.v == 6 * kScale);
+    CHECK(b.n == 3);
+    CHECK(b.interval == PC_IV_1S);
+}
+
+TEST_CASE("CandleSeries::fold_trade opens a bucket at each boundary and skips empty ones") {
+    CandleSeries series;
+    series.fold_trade(100 * kScale, 1 * kScale, 10'999, 1000, PC_IV_1S);
+    series.fold_trade(101 * kScale, 1 * kScale, 11'000, 1000, PC_IV_1S);
+    // Nothing trades for 34 seconds: no flat bars are invented for them.
+    series.fold_trade(102 * kScale, 1 * kScale, 45'000, 1000, PC_IV_1S);
+    // A late print for a bucket that has closed is ignored.
+    series.fold_trade(999 * kScale, 1 * kScale, 11'500, 1000, PC_IV_1S);
+    REQUIRE(series.size() == 3);
+    CHECK(series.at(0).open_ms == 10'000);
+    CHECK(series.at(1).open_ms == 11'000);
+    CHECK(series.at(1).o == 101 * kScale);
+    CHECK(series.at(1).h == 101 * kScale);
+    CHECK(series.at(2).open_ms == 45'000);
+
+    CandleSeries half_minute;
+    half_minute.fold_trade(100 * kScale, 1 * kScale, 1'000'000, 30'000, PC_IV_30S);
+    half_minute.fold_trade(101 * kScale, 1 * kScale, 1'019'999, 30'000, PC_IV_30S);
+    REQUIRE(half_minute.size() == 1);
+    CHECK(half_minute.at(0).open_ms == 990'000);
+    CHECK(half_minute.at(0).c == 101 * kScale);
+}
+
+TEST_CASE("MarketStore ignores assets out of range and events that are not market data") {
+    MarketStore store;
     CHECK(store.find(PC_ASSET_NONE) == nullptr);
-    CHECK(store.find(pc::md::MarketStore::kMaxAssets) == nullptr);
-    CHECK(store.find(pc::md::MarketStore::kMaxAssets + 1000) == nullptr);
+    CHECK(store.find(MarketStore::kMaxAssets) == nullptr);
+    store.apply(market_event(PC_EV_BBO, PC_ASSET_NONE), 1);
 
-    pc_event bad{};
-    bad.kind = PC_EV_BBO;
-    bad.asset = PC_ASSET_NONE;
-    store.apply(bad);  // must be a no-op, not UB
+    // An account event names an asset the user may never look at: it must not allocate that
+    // asset's market storage.
+    store.apply(market_event(PC_EV_POSITION, 9), 1);
+    store.apply(market_event(PC_EV_FILL, 9), 1);
+    CHECK(store.find(9) == nullptr);
 
-    pc::md::InstrumentSnapshot snap{};
-    CHECK_FALSE(store.snapshot(PC_ASSET_NONE, 0, {}, snap));
+    InstrumentSnapshot snap{};
+    CHECK_FALSE(store.snapshot(PC_ASSET_NONE, snap));
+    CHECK_FALSE(store.snapshot(9, snap));
     CHECK_FALSE(snap.valid());
 }
 
-TEST_CASE("MarketStore lazily allocates only touched assets and builds a small snapshot") {
-    pc::md::MarketStore store;
-    CHECK(store.find(7) == nullptr);
-
-    pc_event ev{};
-    ev.kind = PC_EV_BBO;
-    ev.asset = 7;
-    ev.exch_time_ms = 1000;
-    ev.u.bbo.has_bid = true;
-    ev.u.bbo.bid = {10000000000LL, 100000000, 1, 0};
-    ev.u.bbo.has_ask = true;
-    ev.u.bbo.ask = {10010000000LL, 100000000, 1, 0};
-    store.apply(ev);
+TEST_CASE("MarketStore allocates an asset on its first market data and snapshots it") {
+    MarketStore store;
+    pc_event ev = market_event(PC_EV_BBO, 7);
+    ev.u.bbo.has_bid = ev.u.bbo.has_ask = 1;
+    ev.u.bbo.bid = {100 * kScale, 1 * kScale};
+    ev.u.bbo.ask = {101 * kScale, 1 * kScale};
+    store.apply(ev, 5'000'000);
 
     REQUIRE(store.find(7) != nullptr);
-    pc::md::InstrumentSnapshot snap{};
-    REQUIRE(store.snapshot(7, 1000, {}, snap));
+    InstrumentSnapshot snap{};
+    REQUIRE(store.snapshot(7, snap));
     CHECK(snap.asset == 7);
-    CHECK(snap.bbo.execution_bid_px() == 10000000000LL);
-    CHECK(snap.bbo.execution_ask_px() == 10010000000LL);
-    static_assert(sizeof(pc::md::InstrumentSnapshot) <= 64 * 1024);
+    CHECK(snap.bbo.execution_bid_px() == 100 * kScale);
+    CHECK(snap.bbo.execution_ask_px() == 101 * kScale);
+    CHECK(snap.book.best_bid() == 100 * kScale);  // the display book carries the touch
+    CHECK(snap.clocks.bbo.seen());
+    CHECK_FALSE(snap.clocks.book.seen());
+    static_assert(sizeof(InstrumentSnapshot) <= 64 * 1024);
 }
 
-TEST_CASE("staleness: wall-clock signal fires once now exceeds N x rolling cadence") {
-    using namespace pc::md;
-    FeedTracker tracker;
-    tracker.configure(/*check_duplicates=*/false, /*cadence_alpha=*/0.2);
-    StalenessConfig cfg;
-    // Establish a ~1s cadence.
-    tracker.on_message(1000, 1);
-    tracker.on_message(2000, 2);
-    tracker.on_message(3000, 3);
-    CHECK((tracker.signals(3500, cfg) & kStaleWallClock) == 0);         // within 3x cadence
-    CHECK((tracker.signals(3000 + 4000, cfg) & kStaleWallClock) != 0);  // well past 3x cadence
+TEST_CASE("MarketStore folds prints into the sub-minute series only") {
+    MarketStore store;
+    pc_event ev = market_event(PC_EV_TRADE, 3);
+    ev.u.trade.px = 100 * kScale;
+    ev.u.trade.sz = 1 * kScale;
+    ev.u.trade.time_ms = 61'000;
+    store.apply(ev, 1);
+
+    const AssetMarket* market = store.find(3);
+    REQUIRE(market != nullptr);
+    for (uint8_t iv = 0; iv < PC_IV_FIRST_VENUE; ++iv)
+        CHECK(market->candles[iv].size() == 1);
+    // A partial first bar here would later outrank the venue's real one.
+    for (uint8_t iv = PC_IV_FIRST_VENUE; iv < kIntervalCount; ++iv)
+        CHECK(market->candles[iv].size() == 0);
 }
 
-TEST_CASE("staleness: duplicate detection is scoped off for activeAssetCtx-style feeds") {
-    using namespace pc::md;
-    AssetStaleness staleness;
-    pc_asset_ctx ctx{};
-    ctx.mark = 100;
-    // Same payload twice in a row -- must NOT flag kStaleDuplicate for asset_ctx.
-    staleness.on_asset_ctx(ctx, 1000);
-    staleness.on_asset_ctx(ctx, 2000);
-    const auto state = staleness.state(2000, StalenessConfig{});
-    CHECK((state.asset_ctx_signals & kStaleDuplicate) == 0);
+TEST_CASE("MarketStore merges a candle snapshot when its run ends, and reset forgets it") {
+    MarketStore store;
+    pc_event live = market_event(PC_EV_CANDLE, 3);
+    live.u.candle = bar(180'000, 42, 5);
+    store.apply(live, 1);
+
+    const uint16_t flags[] = {PC_F_SNAPSHOT | PC_F_SNAPSHOT_BEGIN, PC_F_SNAPSHOT,
+                              PC_F_SNAPSHOT | PC_F_SNAPSHOT_END};
+    const CandleSeries& series = store.find(3)->candles[PC_IV_1M];
+    for (uint64_t k = 0; k < 3; ++k) {
+        CHECK(series.size() == 1);  // nothing lands until the run is complete
+        pc_event ev = market_event(PC_EV_CANDLE, 3, flags[k]);
+        ev.u.candle = bar(60'000 * (k + 1), 7, 1);
+        store.apply(ev, 1);
+    }
+    REQUIRE(series.size() == 3);
+    CHECK(series.at(0).open_ms == 60'000);
+    CHECK(series.at(2).c == 42);  // the live bar has seen more trades than the snapshot's
+
+    pc_event trade = market_event(PC_EV_TRADE, 3);
+    trade.u.trade.px = 100 * kScale;
+    trade.u.trade.sz = 1 * kScale;
+    trade.u.trade.time_ms = 181'000;
+    store.apply(trade, 1);
+    pc_event book = market_event(PC_EV_L2_BOOK, 3);
+    book.u.l2.n_bid = 1;
+    book.u.l2.bids[0] = {99 * kScale, 1 * kScale};
+    store.apply(book, 1);
+    CHECK(store.find(3)->book.bid_count() == 1);
+
+    store.reset_book(3);
+    CHECK(store.find(3)->book.bid_count() == 0);
+    CHECK(series.size() == 3);
+    store.reset(3);
+    CHECK(series.size() == 0);                            // would have a hole
+    CHECK(store.find(3)->candles[PC_IV_1S].size() == 1);  // built locally: kept
 }
 
-TEST_CASE("staleness: duplicate detection does apply to l2Book/bbo") {
-    using namespace pc::md;
-    AssetStaleness staleness;
-    pc_l2 l2{};
-    l2.n_bid = 1;
-    l2.bids[0] = {100, 1, 1, 0};
-    staleness.on_l2(l2, 1000);
-    staleness.on_l2(l2, 2000);  // byte-identical payload repeated
-    const auto state = staleness.state(2000, StalenessConfig{});
-    CHECK((state.l2_signals & kStaleDuplicate) != 0);
-}
+TEST_CASE("FeedClock calls a feed quiet only well past its own usual gap") {
+    constexpr uint64_t kMs = 1'000'000;
+    FeedClock never;
+    CHECK_FALSE(never.seen());
+    CHECK(never.age_ms(60'000 * kMs) == 0);
+    CHECK_FALSE(never.quiet(60'000 * kMs));
 
-TEST_CASE(
-    "staleness: cross-feed signal fires when l2Book and bbo touches disagree past the window") {
-    using namespace pc::md;
-    AssetStaleness staleness;
-    StalenessConfig cfg;
-    cfg.cross_feed_window_ms = 500;
+    FeedClock slow;  // one update a second
+    for (uint64_t t = 1; t <= 5; ++t)
+        slow.on_update(t * 1000 * kMs);
+    CHECK(slow.seen());
+    CHECK(slow.cadence_ms == 1000);
+    CHECK(slow.age_ms(5'250 * kMs) == 250);
+    CHECK_FALSE(slow.quiet(14'000 * kMs));  // 9 s of silence is under ten usual gaps
+    CHECK(slow.quiet(16'000 * kMs));
 
-    pc_bbo bbo{};
-    bbo.has_bid = true;
-    bbo.bid = {100, 1, 1, 0};
-    bbo.has_ask = true;
-    bbo.ask = {101, 1, 1, 0};
-    staleness.on_bbo(bbo, 1000);
-
-    pc_l2 l2{};
-    l2.n_bid = 1;
-    l2.bids[0] = {90, 1, 1, 0};  // deliberately disagrees with bbo's touch
-    l2.n_ask = 1;
-    l2.asks[0] = {101, 1, 1, 0};
-    staleness.on_l2(l2, 1000);
-    CHECK((staleness.state(1000, cfg).cross_feed_signals & kStaleCrossFeed) == 0);  // just started
-
-    staleness.on_l2(l2, 1000 + 600);  // still disagreeing, past the 500ms window
-    CHECK((staleness.state(1000 + 600, cfg).cross_feed_signals & kStaleCrossFeed) != 0);
-}
-
-// --- locally folded sub-minute candles ---------------------------------------------------
-//
-// The venue serves no candles below 1m (`candleSnapshot` rejects "1s".."30s"), so
-// PC_IV_1S..PC_IV_30S are folded from the trades stream. These cover the bucketing itself,
-// which is the part that has no venue snapshot to fall back on if it is wrong.
-
-TEST_CASE("CandleSeries::fold_trade builds OHLCV buckets from prints") {
-    pc::md::CandleSeries series;
-    const uint64_t sec = 1000;
-
-    series.fold_trade(100 * pc::kScale, 2 * pc::kScale, 10'000, sec, PC_IV_1S);
-    series.fold_trade(105 * pc::kScale, 1 * pc::kScale, 10'400, sec, PC_IV_1S);
-    series.fold_trade(95 * pc::kScale, 3 * pc::kScale, 10'900, sec, PC_IV_1S);
-
-    REQUIRE(series.size() == 1);
-    const pc_candle& bar = series.at(0);
-    CHECK(bar.open_ms == 10'000);
-    CHECK(bar.close_ms == 10'999);
-    CHECK(bar.o == 100 * pc::kScale);
-    CHECK(bar.h == 105 * pc::kScale);
-    CHECK(bar.l == 95 * pc::kScale);
-    CHECK(bar.c == 95 * pc::kScale);
-    CHECK(bar.v == 6 * pc::kScale);
-    CHECK(bar.n == 3);
-    CHECK(bar.interval == PC_IV_1S);
-}
-
-TEST_CASE("CandleSeries::fold_trade opens a new bucket at the interval boundary") {
-    pc::md::CandleSeries series;
-    series.fold_trade(100 * pc::kScale, 1 * pc::kScale, 10'999, 1000, PC_IV_1S);
-    series.fold_trade(101 * pc::kScale, 1 * pc::kScale, 11'000, 1000, PC_IV_1S);
-    REQUIRE(series.size() == 2);
-    CHECK(series.at(0).open_ms == 10'000);
-    CHECK(series.at(1).open_ms == 11'000);
-    CHECK(series.at(1).o == 101 * pc::kScale);
-}
-
-TEST_CASE("CandleSeries::fold_trade skips empty buckets rather than carrying them forward") {
-    // A minute with no prints produces no bar at all: there is no source of truth for a candle
-    // that never traded, and inventing a flat one would misreport volume as real.
-    pc::md::CandleSeries series;
-    series.fold_trade(100 * pc::kScale, 1 * pc::kScale, 10'000, 1000, PC_IV_1S);
-    series.fold_trade(102 * pc::kScale, 1 * pc::kScale, 45'000, 1000, PC_IV_1S);
-    REQUIRE(series.size() == 2);
-    CHECK(series.at(0).open_ms == 10'000);
-    CHECK(series.at(1).open_ms == 45'000);
-}
-
-TEST_CASE("CandleSeries::fold_trade buckets a 30s interval on its own boundaries") {
-    pc::md::CandleSeries series;
-    series.fold_trade(100 * pc::kScale, 1 * pc::kScale, 1'000'000, 30'000, PC_IV_30S);
-    series.fold_trade(101 * pc::kScale, 1 * pc::kScale, 1'019'999, 30'000, PC_IV_30S);
-    REQUIRE(series.size() == 1);
-    CHECK(series.at(0).open_ms == 990'000);
-    CHECK(series.at(0).c == 101 * pc::kScale);
+    FeedClock fast;  // ten a second: the 5 s floor decides
+    for (uint64_t t = 1; t <= 20; ++t)
+        fast.on_update(t * 100 * kMs);
+    CHECK(fast.cadence_ms == 100);
+    CHECK_FALSE(fast.quiet(6'000 * kMs));
+    CHECK(fast.quiet(8'000 * kMs));
 }

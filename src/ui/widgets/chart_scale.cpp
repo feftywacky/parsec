@@ -22,9 +22,8 @@ struct CivilDate {
     uint32_t day;    // 1-31
 };
 
-// Howard Hinnant's days->civil algorithm, verbatim in spirit. Used instead of gmtime_r because
-// the axis re-derives dates for every visible bar every frame: this is branch-free integer
-// work with no libc lock, no locale and no thread-safety caveat.
+// Days since the epoch to a calendar date (Howard Hinnant's algorithm): integer-only, and cheap
+// enough to run for every visible bar each frame.
 CivilDate civil_from_days(int64_t z) noexcept {
     z += 719468;
     const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
@@ -67,9 +66,8 @@ void push_price(PriceTicks& out, Px value, int max_decimals) noexcept {
     out.decimals = std::min(std::max(out.decimals, decimals_for(value)), max_decimals);
 }
 
-// Ticks by decade (1..9 x 10^k), thinned to the pixel budget. Only used when the visible range
-// spans a decade or more -- below that a linear ladder is both denser and easier to read, and
-// on a log axis under one decade the two are visually indistinguishable anyway.
+// Ticks by decade (1..9 x 10^k), thinned to the pixel budget. Used when the visible range spans a
+// decade or more; below that a linear ladder reads better.
 PriceTicks log_decade_ticks(double lo, double hi, float height_px, float min_gap_px,
                             int max_decimals) noexcept {
     PriceTicks out{};
@@ -95,9 +93,8 @@ PriceTicks log_decade_ticks(double lo, double hi, float height_px, float min_gap
     return out;
 }
 
-// --- time ladder ---------------------------------------------------------------------------
-// The steps a minor time tick is allowed to land on. Everything coarser than 12h is left to the
-// day/month/year boundary passes, which carry their own calendar labels.
+// The steps a minor time tick may land on. Anything coarser than 12h is left to the day, month and
+// year boundaries.
 constexpr uint64_t kTimeLadder[] = {
     1'000,     2'000,         5'000,         10'000,         15'000,         30'000,
     kMinuteMs, 2 * kMinuteMs, 5 * kMinuteMs, 10 * kMinuteMs, 15 * kMinuteMs, 30 * kMinuteMs,
@@ -185,9 +182,8 @@ PriceTicks price_ticks(double lo, double hi, float height_px, float min_gap_px, 
     PriceTicks out{};
     if (!(hi > lo) || height_px <= 0.0F || min_gap_px <= 0.0F)
         return out;
-    // Ticks are int64 on the 1e8 grid, so a range past ~9e9 cannot be represented there at
-    // all. Nothing the venue lists comes close; this is here so a runaway axis produces no
-    // gridlines rather than undefined behaviour in the cast below.
+    // Ticks live on the fixed-point grid, which cannot represent a range past ~9e9. Nothing listed
+    // comes close; a runaway axis simply gets no gridlines.
     if (!std::isfinite(lo) || !std::isfinite(hi) || hi > 9.0e9 || lo < -9.0e9)
         return out;
     max_decimals = std::clamp(max_decimals, 0, 8);
@@ -195,8 +191,8 @@ PriceTicks price_ticks(double lo, double hi, float height_px, float min_gap_px, 
     if (log_scale && lo > 0.0 && hi / lo >= 10.0)
         return log_decade_ticks(lo, hi, height_px, min_gap_px, max_decimals);
 
-    // The step is never finer than one unit at the venue's precision for this asset, so a label
-    // can never quote a price the exchange would not accept.
+    // Never finer than one unit at the venue's precision, so no label quotes a price the exchange
+    // would reject.
     const int64_t min_step = kPow10[8 - max_decimals];
     const int max_ticks = std::max(1, static_cast<int>(height_px / min_gap_px));
     const double raw = (hi - lo) * static_cast<double>(kScale) / static_cast<double>(max_ticks);
@@ -225,8 +221,8 @@ PriceTicks price_ticks(double lo, double hi, float height_px, float min_gap_px, 
     int64_t first = (lo_i >= 0 ? (lo_i + step - 1) / step : lo_i / step) * step;
     for (int64_t v = first; v <= hi_i && out.count < PriceTicks::kMax; v += step)
         push_price(out, v, max_decimals);
-    // A log axis under one decade uses the linear ladder but not its uniform spacing: thin
-    // anything the transform has crowded together.
+    // A log axis under one decade uses the linear ladder; thin whatever the transform crowds
+    // together.
     if (log_scale && out.count > 2) {
         PriceTicks thinned{};
         double last_y = -1e30;
@@ -252,14 +248,12 @@ TimeTicks time_ticks(const pc_candle* candles, size_t first, size_t last, uint64
         return out;
 
     const size_t span = last - first + 1;
-    // Also floored so the whole visible range cannot exhaust the tick budget on its left-hand
-    // end: the tiers below fill left to right, and running out mid-axis reads as a chart whose
-    // time labels simply stop.
+    // Floored too, so the visible range cannot use up the tick budget before reaching its right-
+    // hand end.
     size_t stride = std::max<size_t>(1, static_cast<size_t>(std::ceil(min_gap_px / bar_spacing)));
     stride = std::max(stride, (span + TimeTicks::kMax - 1) / TimeTicks::kMax);
 
-    // --- calendar boundaries, coarsest tier first so a month never loses its slot to the day
-    // that happens to sit two bars away from it ---
+    // Calendar boundaries, coarsest first, so a month never loses its slot to a nearby day.
     for (int tier = static_cast<int>(TimeTickWeight::Year);
          tier >= static_cast<int>(TimeTickWeight::Day); --tier) {
         for (size_t i = first; i <= last && out.count < TimeTicks::kMax; ++i) {
@@ -290,9 +284,8 @@ TimeTicks time_ticks(const pc_candle* candles, size_t first, size_t last, uint64
     }
     if (minor_step != 0) {
         for (size_t i = std::max(first, size_t{1}); i <= last && out.count < TimeTicks::kMax; ++i) {
-            // The first bar of a new step bucket, which is where the round time actually falls
-            // -- rounding each bar's own timestamp would put the label on whichever bar
-            // happened to print, and a gap in the series would silently move it.
+            // The first bar of a new step bucket is where the round time falls. Rounding each bar's
+            // own timestamp would let a gap in the series move the label.
             if (candles[i].open_ms / minor_step == candles[i - 1].open_ms / minor_step)
                 continue;
             if (too_close(out, i, stride))

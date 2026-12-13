@@ -4,10 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-# "rlib" added alongside "staticlib" so `cargo test --test signing_vectors` (rust/tests/)
-# has something to link against; cargo cannot build integration tests for a
-# staticlib-only crate. Does not change what gets linked into the C++ binary — Corrosion
-# still only asks for CRATE_TYPES staticlib (04 §5.4).
+# staticlib is what the C++ binary links; rlib lets `cargo test` build rust/tests/.
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
@@ -19,12 +16,12 @@ futures-util = "0.3"
 hex = "0.4"
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 libc = "0.2"
+# Raw-DEFLATE inflate for the compressed `l2` order-book diffs.
+miniz_oxide = "0.8"
 rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "http2"] }
 rmp-serde = "1.3"
-# Explicit, matching the crypto backend tokio-tungstenite's rustls pulls in (both must
-# agree on ring vs aws-lc-rs, and rustls itself ships with NO default provider — see
-# ffi/mod.rs's `install_default()` call, item 1 of this crate's TLS fix).
+# Pins the `ring` backend for every rustls user; ffi/mod.rs installs it as the default.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

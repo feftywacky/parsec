@@ -1,91 +1,101 @@
-//! Signing and key custody for the two Hyperliquid signature schemes (03 §4) plus the
-//! agent-wallet lifecycle and encrypted keystore that sit on top of them.
-//!
-//! - `l1` — phantom-agent signing for trading actions (order, cancel, ...).
-//! - `user_signed` — EIP-712 typed-data signing for account-security / fund-moving actions.
-//! - `agent` — agent keypair generation, address derivation, `approveAgent` construction.
-//! - `keystore` — encrypted-at-rest storage for the agent private key (06 §3, §4).
+//! Signing and key custody: `l1` signs trading actions with the agent key, `agent` builds the
+//! one approval the master key signs, `keystore` keeps the agent key encrypted at rest.
 pub mod agent;
 pub mod keystore;
 pub mod l1;
-pub mod user_signed;
 
-use k256::ecdsa::signature::hazmat::PrehashVerifier as _;
-use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+use k256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
+use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
 use sha3::{Digest, Keccak256};
-use thiserror::Error;
 
 pub(crate) fn keccak(data: &[u8]) -> [u8; 32] {
-    let mut h = Keccak256::new();
-    h.update(data);
-    h.finalize().into()
+    Keccak256::digest(data).into()
 }
 
-/// abi.encode of a value into a left-padded 32-byte word.
+/// ABI-encodes a value of at most 32 bytes as a left-padded word.
 pub(crate) fn word(value: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
-    let start = 32usize.saturating_sub(value.len());
-    out[start..].copy_from_slice(&value[value.len().saturating_sub(32)..]);
+    out[32 - value.len()..].copy_from_slice(value);
     out
 }
 
-/// Ethereum address (last 20 bytes of `keccak256(uncompressed_pubkey[1..])`) for a
-/// secp256k1 verifying key. Shared by agent-address derivation (`agent::derive_address`)
-/// and signature recovery (`recover_address`) so both paths agree by construction.
-pub fn address_from_verifying_key(vk: &VerifyingKey) -> [u8; 20] {
-    let point = vk.to_encoded_point(false);
-    let hash = keccak(&point.as_bytes()[1..]);
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&hash[12..]);
+/// `keccak256(0x1901 || domainSeparator || structHash)` for a Hyperliquid EIP-712 domain
+/// (version "1", zero verifying contract).
+pub(crate) fn eip712_digest(domain_name: &str, chain_id: u64, struct_hash: [u8; 32]) -> [u8; 32] {
+    let domain = [
+        keccak(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+        keccak(domain_name.as_bytes()),
+        keccak(b"1"),
+        word(&chain_id.to_be_bytes()),
+        [0u8; 32],
+    ]
+    .concat();
+    let mut bytes = vec![0x19, 0x01];
+    bytes.extend_from_slice(&keccak(&domain));
+    bytes.extend_from_slice(&struct_hash);
+    keccak(&bytes)
+}
+
+/// Signs a 32-byte digest, returning `r || s || v` with `v` in {27, 28}.
+pub fn sign_digest(key: &SigningKey, digest: &[u8; 32]) -> [u8; 65] {
+    let signature: Signature = key.sign_prehash(digest).expect("a 32-byte digest always signs");
+    let recovery = RecoveryId::trial_recovery_from_prehash(key.verifying_key(), digest, &signature)
+        .expect("a fresh signature is recoverable");
+    let mut out = [0u8; 65];
+    out[..64].copy_from_slice(&signature.to_bytes());
+    out[64] = 27 + recovery.to_byte();
     out
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum AddressError {
-    #[error("address must be '0x' followed by 40 hex characters")]
-    Invalid,
+/// The address that produced `sig` over `digest`, or `None` for a malformed signature.
+pub fn recover_address(digest: &[u8; 32], sig: &[u8; 65]) -> Option<[u8; 20]> {
+    let recovery = RecoveryId::from_byte(sig[64].wrapping_sub(27))?;
+    let signature = Signature::from_slice(&sig[..64]).ok()?;
+    let key = VerifyingKey::recover_from_prehash(digest, &signature, recovery).ok()?;
+    key.verify_prehash(digest, &signature).ok()?;
+    Some(address_from_verifying_key(&key))
 }
 
-/// Parse a `0x`-prefixed hex address into raw bytes. Accepts either case on input;
-/// callers that need the wire form must go through `format_address`, which always
-/// lowercases (03 §4a: "addresses must be lowercase before signing").
-pub fn parse_address(s: &str) -> Result<[u8; 20], AddressError> {
-    let hex_part = s.strip_prefix("0x").ok_or(AddressError::Invalid)?;
-    if hex_part.len() != 40 {
-        return Err(AddressError::Invalid);
-    }
+/// The Ethereum address of a secp256k1 public key.
+pub fn address_from_verifying_key(key: &VerifyingKey) -> [u8; 20] {
+    let hash = keccak(&key.to_encoded_point(false).as_bytes()[1..]);
+    hash[12..].try_into().expect("20 bytes")
+}
+
+pub fn parse_address(text: &str) -> Option<[u8; 20]> {
     let mut out = [0u8; 20];
-    hex::decode_to_slice(hex_part, &mut out).map_err(|_| AddressError::Invalid)?;
-    Ok(out)
+    hex::decode_to_slice(text.strip_prefix("0x")?, &mut out).ok()?;
+    Some(out)
 }
 
-/// Format raw address bytes as the lowercase `0x...` wire representation.
+/// Lowercase `0x...`: the venue hashes addresses as text, so case changes the signature.
 pub fn format_address(bytes: &[u8; 20]) -> String {
     format!("0x{}", hex::encode(bytes))
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum RecoverError {
-    #[error("signature v byte must be 27 or 28")]
-    BadRecoveryId,
-    #[error("malformed r||s signature")]
-    BadSignature,
-    #[error("signature does not recover to a valid public key")]
-    RecoveryFailed,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Recover the signing address from a prehashed digest and a 65-byte `r||s||v` signature.
-/// Used only in tests, to prove structurally that an agent key signing a fund-moving
-/// user-signed action recovers to the agent's own (fundless) address rather than the
-/// master's — the property the whole custody model in 06 §1 rests on.
-pub fn recover_address(digest: &[u8; 32], sig: &[u8; 65]) -> Result<[u8; 20], RecoverError> {
-    let recid =
-        RecoveryId::from_byte(sig[64].wrapping_sub(27)).ok_or(RecoverError::BadRecoveryId)?;
-    let signature = Signature::from_slice(&sig[..64]).map_err(|_| RecoverError::BadSignature)?;
-    let vk = VerifyingKey::recover_from_prehash(digest, &signature, recid)
-        .map_err(|_| RecoverError::RecoveryFailed)?;
-    // Defensive: confirm the recovered key actually verifies before trusting its address.
-    vk.verify_prehash(digest, &signature)
-        .map_err(|_| RecoverError::RecoveryFailed)?;
-    Ok(address_from_verifying_key(&vk))
+    #[test]
+    fn addresses_round_trip_lowercased_and_reject_malformed_input() {
+        let address = parse_address("0xABCDEF0123456789abcdef0123456789ABCDEF01").unwrap();
+        assert_eq!(format_address(&address), "0xabcdef0123456789abcdef0123456789abcdef01");
+        for bad in ["", "abcdef", "0x1234", "0xzz00000000000000000000000000000000000000"] {
+            assert!(parse_address(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_signature_recovers_to_its_signer_and_a_bad_v_is_rejected() {
+        let key = SigningKey::from_slice(&[9u8; 32]).unwrap();
+        let digest = keccak(b"parsec");
+        let mut sig = sign_digest(&key, &digest);
+        assert_eq!(
+            recover_address(&digest, &sig),
+            Some(address_from_verifying_key(key.verifying_key()))
+        );
+        sig[64] = 99;
+        assert_eq!(recover_address(&digest, &sig), None);
+    }
 }

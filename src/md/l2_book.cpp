@@ -15,47 +15,35 @@ void L2Book::apply(const pc_l2& update, uint64_t exch_time_ms, uint64_t recv_tim
     recv_time_ns_ = recv_time_ns;
 }
 
-Px L2Book::best_bid() const noexcept {
-    return n_bid_ ? bids_[0].px : 0;
-}
-
-Px L2Book::best_ask() const noexcept {
-    return n_ask_ ? asks_[0].px : 0;
-}
-
 Px L2Book::mid() const noexcept {
-    const auto bid = best_bid(), ask = best_ask();
+    const Px bid = best_bid(), ask = best_ask();
     return bid && ask ? bid + (ask - bid) / 2 : 0;
 }
 
 Px L2Book::spread() const noexcept {
-    const auto bid = best_bid(), ask = best_ask();
+    const Px bid = best_bid(), ask = best_ask();
     return bid && ask && ask >= bid ? ask - bid : 0;
 }
 
-// Cumulative resting size priced at or better than px, on the side an order of `side` would
-// cross into (a Buy sweeps asks, a Sell sweeps bids).
 Qty L2Book::depth_within(Px px, Side side) const noexcept {
-    Qty total{};
     const auto& levels = side == Side::Buy ? asks_ : bids_;
-    const auto count = side == Side::Buy ? n_ask_ : n_bid_;
+    const uint8_t count = side == Side::Buy ? n_ask_ : n_bid_;
+    Qty total{};
     for (uint8_t i = 0; i < count; ++i) {
-        if ((side == Side::Buy && levels[i].px > px) || (side == Side::Sell && levels[i].px < px))
+        if (side == Side::Buy ? levels[i].px > px : levels[i].px < px)
             break;
         total += levels[i].sz;
     }
     return total;
 }
 
-// Walks the book on the crossed side and reports what filling `requested` size would cost;
-// `result.filled` is less than `requested` if the visible depth runs out.
 L2Book::Sweep L2Book::sweep(Side side, Qty requested) const noexcept {
     Sweep result{};
     if (requested <= 0)
         return result;
     const auto& levels = side == Side::Buy ? asks_ : bids_;
-    const auto count = side == Side::Buy ? n_ask_ : n_bid_;
-    __int128 cost{};
+    const uint8_t count = side == Side::Buy ? n_ask_ : n_bid_;
+    __int128 cost{};  // px * qty overflows int64 well inside realistic sizes
     for (uint8_t i = 0; i < count && result.filled < requested; ++i) {
         const Qty take = std::min(requested - result.filled, levels[i].sz);
         if (take <= 0)

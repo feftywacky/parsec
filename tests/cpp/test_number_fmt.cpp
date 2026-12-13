@@ -6,12 +6,8 @@
 
 #include "core/units.hpp"
 
-// number_fmt.cpp lives under src/ui/widgets/ (parsec_ui, per the Phase 2 brief's required
-// file layout) and has no ImGui/ImPlot/GLFW dependency of its own -- only <core/units.hpp> --
-// but parsec_tests links only parsec_core (CMakeLists.txt, which this phase does not own).
-// Rather than editing that shared, multi-agent-owned CMakeLists.txt to add a parsec_ui link
-// (pulling OpenGL/GLFW into the test binary for a formatter that needs neither), this test
-// compiles the implementation directly into its own translation unit.
+// The formatter needs no ImGui, and the test binary does not link the UI library, so its
+// implementation is compiled straight into this file.
 #include "ui/widgets/number_fmt.cpp"
 
 using namespace pc;
@@ -191,4 +187,35 @@ TEST_CASE("format_duration keeps two components at most") {
     CHECK(eq(format_duration(3 * 86'400'000, buf, sizeof(buf)), "3d"));
     // Seconds are the finest component: sub-second spans read as 0s, not as an empty string.
     CHECK(eq(format_duration(500, buf, sizeof(buf)), "0s"));
+}
+
+TEST_CASE("parse_fixed reads plain decimals onto the 1e8 grid") {
+    int64_t v = -1;
+    CHECK(parse_fixed("0", &v));
+    CHECK(v == 0);
+    CHECK(parse_fixed("78123.5", &v));
+    CHECK(v == 78123 * kScale + kScale / 2);
+    CHECK(parse_fixed(".25", &v));
+    CHECK(v == kScale / 4);
+    CHECK(parse_fixed("1.", &v));
+    CHECK(v == kScale);
+    CHECK(parse_fixed("0.123456789", &v));  // digits past the eighth are dropped
+    CHECK(v == 12345678);
+
+    v = 7;
+    for (const char* bad : {"", ".", "-1", "1e5", "1,000", "1.2.3", " 1", "$5"}) {
+        CHECK_FALSE(parse_fixed(bad, &v));
+        CHECK(v == 7);  // left alone on failure
+    }
+    CHECK_FALSE(parse_fixed(nullptr, &v));
+}
+
+TEST_CASE("parse_fixed rejects a number too large to scale instead of wrapping") {
+    int64_t v = 7;
+    CHECK(parse_fixed("92233720367", &v));
+    CHECK(v == 92233720367LL * kScale);
+    v = 7;
+    CHECK_FALSE(parse_fixed("92233720368", &v));
+    CHECK_FALSE(parse_fixed("99999999999999999999999999", &v));
+    CHECK(v == 7);
 }

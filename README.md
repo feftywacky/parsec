@@ -17,6 +17,9 @@ cmake --build build
 ./build/parsec --testnet   # testnet
 ```
 
+`--keystore=PATH` uses a keystore other than the default one in `~/.parsec`, and
+`PARSEC_FONT=/path/to/font.ttf` replaces the interface font.
+
 ### Connecting your account
 
 On first launch Parsec asks you to connect an account:
@@ -33,7 +36,7 @@ or passed on the command line.
 
 | Part | Language | Job |
 |---|---|---|
-| Trading core | C++20 | market data, order state, risk, portfolio math |
+| Trading core | C++20 | market data, order rounding and fill estimates, portfolio math |
 | Network edge | Rust | WebSocket and REST, message decoding, order signing |
 | Interface | Dear ImGui | charts, book, ticket, positions |
 
@@ -56,3 +59,7 @@ ctest --test-dir build
 
 Parsec supports Hyperliquid **perpetuals only**. Spot trading and deposits/withdrawals are not
 supported yet.
+
+Parsec is another window onto the same account as the Hyperliquid web app. Orders, positions
+and balances are read from the exchange, so an order placed in either one shows in both, and
+it rests until it fills or you cancel it. Closing Parsec cancels nothing.

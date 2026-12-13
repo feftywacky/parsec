@@ -7,11 +7,8 @@
 
 #include "core/units.hpp"
 
-// chart_scale.cpp lives under src/ui/widgets/ but has no ImGui/ImPlot/GLFW dependency -- it is
-// the chart's pure axis arithmetic, deliberately split out so it can be tested without a
-// window. parsec_tests links only parsec_core, so (following tests/cpp/test_number_fmt.cpp)
-// the implementation is compiled straight into this translation unit rather than editing the
-// shared CMakeLists.txt to pull OpenGL into the test binary.
+// The chart's axis arithmetic needs no ImGui, and the test binary does not link the UI
+// library, so its implementation is compiled straight into this file.
 #include "ui/widgets/chart_scale.cpp"
 
 using namespace pc;

@@ -1,59 +1,26 @@
-//! Authenticated `/exchange` actions: builds the ordered wire struct from
-//! `codec::exchange`, signs it through `Session::sign_action`, POSTs it, and maps the
-//! response onto `PC_EV_ORDER_ACK` / informational `PC_EV_ERROR` events.
-//!
-//! **The response trap (docs/03 §8).** `status: "ok"` at the top level is never
-//! success by itself for `order`/`cancel`/`cancelByCloid`; the real outcome is one of:
-//! 1. A **top-level error** — `{"status":"err","response":"<string>"}` — the whole
-//!    request failed before any per-order validation ran (bad signature, unknown
-//!    user, ...).
-//! 2. A **bulk result** — `{"status":"ok","response":{"data":{"statuses":[...]}}}` —
-//!    one element per submitted order/cancel, each independently `resting`, `filled`,
-//!    `error`, or (cancel only) the bare string `"success"`.
-//! 3. A **single error for the whole batch** — `{"status":"ok",
-//!    "response":{"data":{"status":{"error":"..."}}}}` — pre-validation rejected the
-//!    entire payload (e.g. non-reduce-only TP/SL, an empty batch). The docs' own
-//!    guidance is to treat this as if the same error had been returned once per
-//!    submitted element, so `map_batch_outcome` replicates it across every slot.
-//!
-//! Every ack pushed from here carries the `req_id` the triggering `pc_*` call
-//! returned — the C++ engine correlates purely on that field (`pc_order_ack` has no
-//! cloid), so getting it right is load-bearing.
-use crate::codec::decimal::parse_scaled;
+//! Signed `/exchange` actions behind `pc_place_order`, `pc_cancel_*` and `pc_set_leverage`.
+//! Each runs as its own task and reports back through events: a `PC_EV_ORDER_ACK` per order
+//! or cancel, `PC_EV_ERROR` for everything else.
 use crate::codec::exchange::{
-    self, grouping, trigger_order, Cancel, CancelAction, CancelByCloidAction, CancelByCloidEntry,
-    LeverageAction, ModifyAction, OidOrCloid, OrderAction, OrderWire, ScheduleCancelAction,
-    UpdateIsolatedMarginAction, TPSL_SL, TPSL_TP,
+    grouping, limit_order, trigger_order, Cancel, CancelAction, LeverageAction, OrderAction,
+    OrderWire,
 };
-use crate::ffi::queue::EventQueue;
+use crate::codec::{integer, number, string};
+use crate::ffi::fetch::Ctx;
 use crate::ffi::types::*;
-use crate::session::{Session, SessionError};
-use crate::transport::http::{HttpClient, HttpError};
+use crate::session::Session;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-fn scaled(v: Option<&Value>) -> i64 {
-    v.and_then(Value::as_str)
-        .and_then(|s| parse_scaled(s).ok())
-        .unwrap_or(0)
-}
-
-fn u64_field(v: Option<&Value>) -> u64 {
-    v.and_then(Value::as_u64).unwrap_or(0)
-}
-
-/// One parsed element of `response.data.statuses[]`, or the batch-wide outcome from a
-/// pre-validation rejection.
-struct AckOutcome {
+/// What the venue said about one order or cancel.
+#[derive(Default)]
+struct Ack {
     status: u16,
     oid: u64,
     filled_sz: i64,
@@ -61,485 +28,216 @@ struct AckOutcome {
     err: String,
 }
 
-impl AckOutcome {
-    fn error(message: impl Into<String>) -> Self {
+impl Ack {
+    fn of(status: u16) -> Self {
         Self {
-            status: PC_ACK_ERR,
-            oid: 0,
-            filled_sz: 0,
-            avg_px: 0,
-            err: message.into(),
+            status,
+            ..Self::default()
         }
     }
 
-    fn success() -> Self {
+    fn error(message: &str) -> Self {
         Self {
-            status: PC_ACK_SUCCESS,
-            oid: 0,
-            filled_sz: 0,
-            avg_px: 0,
-            err: String::new(),
+            err: message.to_string(),
+            ..Self::of(PC_ACK_ERR)
         }
     }
+
+    fn event(self, req_id: u64, asset: u32) -> PcEvent {
+        let ack = PcOrderAck {
+            status: self.status,
+            oid: self.oid,
+            filled_sz: self.filled_sz,
+            avg_px: self.avg_px,
+            err: c_text(&self.err),
+        };
+        PcEvent::new(PC_EV_ORDER_ACK, asset, 0, req_id, PcEventUnion { ack })
+    }
 }
 
-/// Parse one element of an `order` action's `statuses[]` array (docs/03 §3's response
-/// examples): `{"resting":{"oid":..}}`, `{"filled":{...}}`, `{"error":"..."}`, or the
-/// bare strings `"waitingForFill"`/`"waitingForTrigger"`.
-fn parse_order_status(elem: &Value) -> AckOutcome {
-    if let Some(s) = elem.as_str() {
-        return match s {
-            "waitingForFill" => AckOutcome {
-                status: PC_ACK_WAITING_FOR_FILL,
-                oid: 0,
-                filled_sz: 0,
-                avg_px: 0,
-                err: String::new(),
-            },
-            "waitingForTrigger" => AckOutcome {
-                status: PC_ACK_WAITING_FOR_TRIGGER,
-                oid: 0,
-                filled_sz: 0,
-                avg_px: 0,
-                err: String::new(),
-            },
-            other => AckOutcome::error(format!("unrecognized order status: {other}")),
+/// One element of an order reply's `statuses`.
+fn order_ack(status: &Value) -> Ack {
+    if let Some(resting) = status.get("resting") {
+        return Ack {
+            oid: integer(resting, "oid").unwrap_or(0),
+            ..Ack::of(PC_ACK_RESTING)
         };
     }
-    if let Some(resting) = elem.get("resting") {
-        return AckOutcome {
-            status: PC_ACK_RESTING,
-            oid: u64_field(resting.get("oid")),
-            filled_sz: 0,
-            avg_px: 0,
-            err: String::new(),
+    if let Some(filled) = status.get("filled") {
+        return Ack {
+            oid: integer(filled, "oid").unwrap_or(0),
+            filled_sz: number(filled, "totalSz"),
+            avg_px: number(filled, "avgPx"),
+            ..Ack::of(PC_ACK_FILLED)
         };
     }
-    if let Some(filled) = elem.get("filled") {
-        return AckOutcome {
-            status: PC_ACK_FILLED,
-            oid: u64_field(filled.get("oid")),
-            filled_sz: scaled(filled.get("totalSz")),
-            avg_px: scaled(filled.get("avgPx")),
-            err: String::new(),
-        };
-    }
-    if let Some(err) = elem.get("error").and_then(Value::as_str) {
-        return AckOutcome::error(err.to_string());
-    }
-    AckOutcome::error("unrecognized order status shape")
-}
-
-/// Parse one element of a `cancel`/`cancelByCloid` action's `statuses[]` array: the
-/// bare string `"success"` or `{"error":"..."}`.
-fn parse_cancel_status(elem: &Value) -> AckOutcome {
-    if elem.as_str() == Some("success") {
-        return AckOutcome::success();
-    }
-    if let Some(err) = elem.get("error").and_then(Value::as_str) {
-        return AckOutcome::error(err.to_string());
-    }
-    AckOutcome::error("unrecognized cancel status shape")
-}
-
-/// Walk one `/exchange` response and produce exactly `expected` outcomes, handling
-/// all three shapes from docs/03 §8 (see this module's doc comment). `parse_elem`
-/// decodes one element of a per-order/per-cancel `statuses[]` array.
-fn map_batch_outcome(
-    response: &Value,
-    expected: usize,
-    parse_elem: impl Fn(&Value) -> AckOutcome,
-) -> Vec<AckOutcome> {
-    let expected = expected.max(1);
-    // Shape 1: top-level failure — `response` itself is a bare string.
-    if response.get("status").and_then(Value::as_str) == Some("err") {
-        let message = response
-            .get("response")
-            .and_then(Value::as_str)
-            .unwrap_or("request rejected")
-            .to_string();
-        return (0..expected).map(|_| AckOutcome::error(&message)).collect();
-    }
-    let data = response.pointer("/response/data");
-    // Shape 2: one element per submitted order/cancel.
-    if let Some(statuses) = data
-        .and_then(|d| d.get("statuses"))
-        .and_then(Value::as_array)
-    {
-        return statuses.iter().map(parse_elem).collect();
-    }
-    // Shape 3: pre-validation rejected the whole batch as a single error — the docs
-    // recommend treating this as if it applied to every element (docs/03 §8's
-    // "Pre-validation" note).
-    if let Some(error) = data
-        .and_then(|d| d.get("status"))
-        .and_then(|s| s.get("error"))
-        .and_then(Value::as_str)
-    {
-        return (0..expected).map(|_| AckOutcome::error(error)).collect();
-    }
-    // `{"status":"ok","response":{"type":"default"}}` — success with no per-element
-    // detail (updateLeverage, updateIsolatedMargin, scheduleCancel). Callers that
-    // expect per-order acks never hit this arm because `statuses` is always present
-    // for `order`/`cancel`/`cancelByCloid`.
-    (0..expected).map(|_| AckOutcome::success()).collect()
-}
-
-fn ack_event(req_id: u64, asset: u32, outcome: AckOutcome) -> PcEvent {
-    let mut err = [0 as std::os::raw::c_char; PC_ERR_LEN];
-    for (dst, src) in err.iter_mut().zip(outcome.err.as_bytes()) {
-        *dst = *src as std::os::raw::c_char;
-    }
-    PcEvent {
-        kind: PC_EV_ORDER_ACK,
-        flags: 0,
-        asset,
-        req_id,
-        exch_time_ms: 0,
-        recv_time_ns: crate::ffi::monotonic_ns(),
-        u: PcEventUnion {
-            ack: PcOrderAck {
-                status: outcome.status,
-                oid: outcome.oid,
-                filled_sz: outcome.filled_sz,
-                avg_px: outcome.avg_px,
-                err,
-            },
-        },
+    match status.as_str() {
+        // The children of a TP/SL bracket: parked until the parent fills or triggers.
+        Some("waitingForFill") => Ack::of(PC_ACK_WAITING_FOR_FILL),
+        Some("waitingForTrigger") => Ack::of(PC_ACK_WAITING_FOR_TRIGGER),
+        _ => Ack::error(string(status, "error").unwrap_or("unrecognized order status")),
     }
 }
 
-fn info_event(req_id: u64, code: i32, message: &str) -> PcEvent {
-    PcEvent::error(code, message, req_id)
-}
-
-/// Sign `action` and POST it to `/exchange`, honouring the client-side rate budget
-/// pre-flight gate (03 §7) and the documented 429 backoff. Returns the decoded JSON
-/// response body, or a human-readable error with no signature/account material in it.
-async fn sign_and_send<A: Serialize>(
-    session: &Session,
-    http: &HttpClient,
-    events: &EventQueue,
-    req_id: u64,
-    action: A,
-    address_weight: i64,
-) -> Result<Value, String> {
-    let now = now_ms();
-    if !session.rate_budget.can_send(now) {
-        return Err(
-            "address rate budget exhausted or in post-429 cooldown; try again shortly".to_string(),
-        );
-    }
-    let body = session
-        .sign_action(action, now, None, None)
-        .map_err(|e| match e {
-            SessionError::NetworkMismatch => "signer network does not match transport".into(),
-            SessionError::NonceOutOfWindow { nonce, t_ms } => {
-                format!("nonce {nonce} fell outside the accepted window around {t_ms}")
-            }
-        })?;
-    let json = serde_json::to_value(&body).map_err(|e| format!("encode failed: {e}"))?;
-    // Address-limit accounting is spent optimistically, before the response is known
-    // (03 §7's batching rule: n orders/cancels cost n address-limit units even though
-    // this is one HTTP request) — an eventual 429 already means the estimate was
-    // stale, so `reconcile` (via userRateLimit) is the authoritative correction, not
-    // this pre-flight guess.
-    session.rate_budget.consume(address_weight);
-    http.post_exchange_with_retry(&json, |retry_after_ms| {
-        events.push(PcEvent {
-            kind: PC_EV_RATE,
-            flags: 0,
-            asset: PC_ASSET_NONE,
-            req_id,
-            exch_time_ms: 0,
-            recv_time_ns: crate::ffi::monotonic_ns(),
-            u: PcEventUnion {
-                rate: PcRate {
-                    remaining: session.rate_budget.remaining_estimate(),
-                    reset_ms: retry_after_ms,
-                },
-            },
-        });
-        if retry_after_ms > 0 {
-            session.rate_budget.on_rate_limited(now_ms());
-        }
-    })
-    .await
-    .map_err(describe_http_error)
-}
-
-fn describe_http_error(e: HttpError) -> String {
-    match e {
-        HttpError::RateLimited { .. } => "rate limited; exhausted local retry budget".to_string(),
-        HttpError::Server(code) => format!("venue returned server error {code}"),
-        HttpError::Client(code) => format!("venue returned client error {code}"),
-        HttpError::Decode => "malformed response body".to_string(),
-        HttpError::Request(msg) => format!("request failed: {msg}"),
+fn cancel_ack(status: &Value) -> Ack {
+    match status.as_str() {
+        Some("success") => Ack::of(PC_ACK_SUCCESS),
+        _ => Ack::error(string(status, "error").unwrap_or("unrecognized cancel status")),
     }
 }
 
-// ---------------------------------------------------------------------------------
-// pc_order -> OrderWire
-// ---------------------------------------------------------------------------------
+/// The reason the venue refused a whole request: `{"status":"err","response":"<reason>"}`.
+fn refusal(response: &Value) -> Option<&str> {
+    (string(response, "status") == Some("err"))
+        .then(|| string(response, "response").unwrap_or("request rejected"))
+}
+
+/// Maps a batch reply onto one ack per request. The venue answers in three shapes: a
+/// top-level refusal, a `statuses` array with one entry per request, or a single
+/// `data.status.error` that applies to the whole batch. Whole-batch errors are replicated so
+/// every request still gets its ack.
+fn batch_acks(response: &Value, expected: usize, parse: fn(&Value) -> Ack) -> Vec<Ack> {
+    let data = response.pointer("/response/data").unwrap_or(&Value::Null);
+    let whole_batch = refusal(response).or_else(|| data.pointer("/status/error")?.as_str());
+    match (whole_batch, data.get("statuses").and_then(Value::as_array)) {
+        (Some(reason), _) => (0..expected).map(|_| Ack::error(reason)).collect(),
+        (None, Some(statuses)) => statuses.iter().map(parse).collect(),
+        (None, None) => (0..expected).map(|_| Ack::of(PC_ACK_SUCCESS)).collect(),
+    }
+}
+
+/// Signs `action`, posts it and returns the venue's reply. Only a 429 is retried: it means
+/// the request never reached matching, so resending the same nonce cannot double-submit.
+/// The address budget is the venue's to enforce -- nothing is rationed locally, because a
+/// stale local estimate must never be what stops a cancel from going out.
+async fn send<A: Serialize>(session: &Session, ctx: &Ctx, req_id: u64, action: A) -> Result<Value, String> {
+    let body = serde_json::to_value(session.sign_action(action, now_ms()))
+        .map_err(|e| format!("could not encode the action: {e}"))?;
+    ctx.http
+        .post_with_retry("/exchange", &body, |wait_ms| {
+            ctx.events.push(PcEvent::rate(-1, wait_ms, req_id))
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
 
 fn order_wire(o: &PcOrder) -> OrderWire {
+    let (is_buy, reduce_only) = (o.is_buy != 0, o.reduce_only != 0);
     if o.tpsl == PC_TPSL_NONE {
-        exchange::limit_order(
-            o.asset,
-            o.is_buy != 0,
-            o.limit_px,
-            o.sz,
-            o.reduce_only != 0,
-            o.tif,
-            o.cloid,
-        )
-    } else {
-        let tpsl = if o.tpsl == PC_TPSL_TP {
-            TPSL_TP
-        } else {
-            TPSL_SL
-        };
-        trigger_order(
-            o.asset,
-            o.is_buy != 0,
-            o.limit_px,
-            o.trigger_px,
-            o.sz,
-            o.reduce_only != 0,
-            o.is_market_trigger != 0,
-            tpsl,
-            o.cloid,
-        )
+        return limit_order(o.asset, is_buy, o.limit_px, o.sz, reduce_only, o.tif, o.cloid);
     }
+    let leg = if o.tpsl == PC_TPSL_TP { "tp" } else { "sl" };
+    let is_market = o.is_market_trigger != 0;
+    trigger_order(o.asset, is_buy, o.limit_px, o.trigger_px, o.sz, reduce_only, is_market, leg, o.cloid)
 }
 
-fn grouping_str(g: u8) -> &'static str {
-    match g {
-        PC_GROUP_NORMAL_TPSL => grouping::NORMAL_TPSL,
-        PC_GROUP_POSITION_TPSL => grouping::POSITION_TPSL,
-        _ => grouping::NA,
+pub async fn place_order(session: Arc<Session>, ctx: Ctx, req_id: u64, req: PcOrderReq) {
+    let orders = &req.orders[..(req.n_orders as usize).min(req.orders.len())];
+    if orders.is_empty() {
+        return ctx.events.push(PcEvent::error(-5, "order batch is empty", req_id));
     }
-}
-
-// ---------------------------------------------------------------------------------
-// pc_place_order
-// ---------------------------------------------------------------------------------
-
-pub async fn place_order(
-    session: Arc<Session>,
-    http: HttpClient,
-    events: EventQueue,
-    req_id: u64,
-    req: PcOrderReq,
-) {
-    let n = (req.n_orders as usize).min(req.orders.len());
-    if n == 0 {
-        events.push(info_event(req_id, -5, "order batch is empty"));
-        return;
-    }
-    let orders: Vec<PcOrder> = req.orders[..n].to_vec();
-    let wire: Vec<OrderWire> = orders.iter().map(order_wire).collect();
-    let assets: Vec<u32> = orders.iter().map(|o| o.asset).collect();
     let action = OrderAction {
         typ: "order",
-        orders: wire,
-        grouping: grouping_str(req.grouping),
-        builder: None,
+        orders: orders.iter().map(order_wire).collect(),
+        grouping: match req.grouping {
+            PC_GROUP_NORMAL_TPSL => grouping::NORMAL_TPSL,
+            PC_GROUP_POSITION_TPSL => grouping::POSITION_TPSL,
+            _ => grouping::NA,
+        },
     };
-    match sign_and_send(&session, &http, &events, req_id, action, n as i64).await {
+    match send(&session, &ctx, req_id, action).await {
         Ok(response) => {
-            for (outcome, asset) in map_batch_outcome(&response, n, parse_order_status)
-                .into_iter()
-                .zip(assets)
-            {
-                events.push(ack_event(req_id, asset, outcome));
+            let acks = batch_acks(&response, orders.len(), order_ack);
+            for (ack, order) in acks.into_iter().zip(orders) {
+                ctx.events.push(ack.event(req_id, order.asset));
             }
         }
-        Err(message) => events.push(info_event(req_id, -6, &message)),
+        // Not an ack: after a transport failure the order may or may not be live.
+        Err(message) => ctx.events.push(PcEvent::error(-6, &message, req_id)),
     }
 }
 
-// ---------------------------------------------------------------------------------
-// pc_cancel_order / pc_cancel_by_cloid
-// ---------------------------------------------------------------------------------
-
-pub async fn cancel_order(
-    session: Arc<Session>,
-    http: HttpClient,
-    events: EventQueue,
-    req_id: u64,
-    asset: u32,
-    oid: u64,
-) {
+async fn cancel(session: &Session, ctx: &Ctx, req_id: u64, cancels: Vec<Cancel>) {
+    let targets: Vec<(u32, u64)> = cancels.iter().map(|c| (c.a, c.o)).collect();
     let action = CancelAction {
         typ: "cancel",
-        cancels: vec![Cancel { a: asset, o: oid }],
-        // `f` omitted (false): a cancel_order caller doesn't tell us whether this is a
-        // trigger order, and `f: true` rejects those outright (03 §"cancel").
-        f: false,
+        cancels,
     };
-    match sign_and_send(&session, &http, &events, req_id, action, 1).await {
+    match send(session, ctx, req_id, action).await {
         Ok(response) => {
-            for outcome in map_batch_outcome(&response, 1, parse_cancel_status) {
-                let mut outcome = outcome;
-                if outcome.status == PC_ACK_SUCCESS {
-                    outcome.oid = oid;
+            let acks = batch_acks(&response, targets.len(), cancel_ack);
+            for (mut ack, (asset, oid)) in acks.into_iter().zip(targets) {
+                // A cancel reply does not echo the oid; carry it so the row can be matched.
+                if ack.status == PC_ACK_SUCCESS {
+                    ack.oid = oid;
                 }
-                events.push(ack_event(req_id, asset, outcome));
+                ctx.events.push(ack.event(req_id, asset));
             }
         }
-        Err(message) => events.push(info_event(req_id, -6, &message)),
+        Err(message) => ctx.events.push(PcEvent::error(-6, &message, req_id)),
     }
 }
 
-pub async fn cancel_by_cloid(
-    session: Arc<Session>,
-    http: HttpClient,
-    events: EventQueue,
-    req_id: u64,
-    asset: u32,
-    cloid: [u8; 16],
-) {
-    let action = CancelByCloidAction {
-        typ: "cancelByCloid",
-        cancels: vec![CancelByCloidEntry {
-            asset,
-            cloid: format!("0x{}", hex::encode(cloid)),
-        }],
-        f: false,
-    };
-    match sign_and_send(&session, &http, &events, req_id, action, 1).await {
-        Ok(response) => {
-            for outcome in map_batch_outcome(&response, 1, parse_cancel_status) {
-                events.push(ack_event(req_id, asset, outcome));
-            }
-        }
-        Err(message) => events.push(info_event(req_id, -6, &message)),
-    }
+pub async fn cancel_order(session: Arc<Session>, ctx: Ctx, req_id: u64, asset: u32, oid: u64) {
+    cancel(&session, &ctx, req_id, vec![Cancel { a: asset, o: oid }]).await
 }
 
-// ---------------------------------------------------------------------------------
-// pc_modify_order
-// ---------------------------------------------------------------------------------
-
-pub async fn modify_order(
-    session: Arc<Session>,
-    http: HttpClient,
-    events: EventQueue,
-    req_id: u64,
-    oid: u64,
-    order: PcOrder,
-) {
-    let asset = order.asset;
-    let action = ModifyAction {
-        typ: "modify",
-        oid: OidOrCloid::Oid(oid),
-        order: order_wire(&order),
-        // `always_place` stays false/omitted: a modify that can't cancel the resting
-        // order should not silently place a brand-new one (03 §"modify").
-        a: false,
-    };
-    match sign_and_send(&session, &http, &events, req_id, action, 1).await {
-        Ok(response) => {
-            // `modify` has no `statuses[]` of its own on success — it mirrors `order`'s
-            // shape when it fails validation, and returns `{"type":"default"}` when it
-            // succeeds; `map_batch_outcome`'s fallback arm covers the latter.
-            for outcome in map_batch_outcome(&response, 1, parse_order_status) {
-                events.push(ack_event(req_id, asset, outcome));
-            }
-        }
-        Err(message) => events.push(info_event(req_id, -6, &message)),
-    }
-}
-
-// ---------------------------------------------------------------------------------
-// pc_cancel_all
-// ---------------------------------------------------------------------------------
-
-/// No batch "cancel everything" action exists on the venue — `cancel_all` first reads
-/// back every resting order via `openOrders` (queried with the **master** address per
-/// docs/03 §5) and then submits one `cancel` batch naming each of them.
-pub async fn cancel_all(
-    session: Arc<Session>,
-    http: HttpClient,
-    events: EventQueue,
-    registry: crate::universe::SharedRegistry,
-    req_id: u64,
-) {
-    let master = crate::signer::format_address(&session.master_address().0);
-    let body = serde_json::json!({"type": "openOrders", "user": master});
-    let open = match http
-        .post_info_with_retry(&body, |_| {})
-        .await
-        .map_err(describe_http_error)
-    {
-        Ok(v) => v,
-        Err(message) => {
-            events.push(info_event(
-                req_id,
-                -7,
-                &format!("openOrders fetch failed: {message}"),
-            ));
-            return;
-        }
-    };
-    let orders: Vec<crate::codec::info::OpenOrder> = match serde_json::from_value(open) {
-        Ok(v) => v,
-        Err(e) => {
-            events.push(info_event(
-                req_id,
-                -7,
-                &format!("openOrders decode failed: {e}"),
-            ));
-            return;
-        }
-    };
-    if orders.is_empty() {
-        events.push(info_event(req_id, 0, "no open orders to cancel"));
-        return;
-    }
-    let cancels: Vec<(u32, Cancel)> = orders
+/// The perp orders in an `openOrders` reply as cancels, plus how many rows were left out
+/// because they rest on a market this client does not trade. Those have no perp asset id,
+/// and one bad id would make the venue refuse the whole batch.
+fn perp_cancels(ctx: &Ctx, open: &[Value]) -> (Vec<Cancel>, usize) {
+    let cancels: Vec<Cancel> = open
         .iter()
-        .map(|o| {
-            let asset = registry.index_of(&o.coin);
-            (asset, Cancel { a: asset, o: o.oid })
+        .filter_map(|order| {
+            let asset = ctx.registry.index_of(string(order, "coin")?);
+            (asset != PC_ASSET_NONE).then_some(Cancel {
+                a: asset,
+                o: order.get("oid")?.as_u64()?,
+            })
         })
         .collect();
-    let n = cancels.len();
-    let action = CancelAction {
-        typ: "cancel",
-        cancels: cancels
-            .iter()
-            .map(|(_, c)| Cancel { a: c.a, o: c.o })
-            .collect(),
-        f: false,
-    };
-    match sign_and_send(&session, &http, &events, req_id, action, n as i64).await {
-        Ok(response) => {
-            for ((asset, cancel), outcome) in
-                cancels
-                    .into_iter()
-                    .zip(map_batch_outcome(&response, n, parse_cancel_status))
-            {
-                let mut outcome = outcome;
-                if outcome.status == PC_ACK_SUCCESS {
-                    outcome.oid = cancel.o;
-                }
-                events.push(ack_event(req_id, asset, outcome));
-            }
-        }
-        Err(message) => events.push(info_event(req_id, -6, &message)),
-    }
+    let skipped = open.len() - cancels.len();
+    (cancels, skipped)
 }
 
-// ---------------------------------------------------------------------------------
-// pc_set_leverage / pc_set_iso_margin
-// ---------------------------------------------------------------------------------
+/// Cancels every resting perp order. The venue has no cancel-all action, so the open orders
+/// are read back and cancelled as one batch.
+pub async fn cancel_all(session: Arc<Session>, ctx: Ctx, req_id: u64) {
+    if ctx.registry.is_empty() {
+        return ctx.events.push(PcEvent::error(-7, "cancel all: the market list has not loaded yet", req_id));
+    }
+    let body = json!({"type": "openOrders", "user": session.master_address()});
+    let open: Vec<Value> = match ctx.info(body, req_id).await {
+        Ok(open) => open,
+        Err(message) => return ctx.events.push(PcEvent::error(-7, &message, req_id)),
+    };
+    let (cancels, skipped) = perp_cancels(&ctx, &open);
+    if skipped > 0 {
+        let note = format!("cancel all: {skipped} order(s) on spot or builder markets were left open");
+        ctx.events.push(PcEvent::error(1, &note, req_id));
+    }
+    if cancels.is_empty() {
+        return ctx.events.push(PcEvent::error(0, "no open orders to cancel", req_id));
+    }
+    cancel(&session, &ctx, req_id, cancels).await
+}
+
+/// Reports an action whose reply is a bare ok or refusal: code 0 on success, -8 when the
+/// venue refused, -6 when the request itself failed.
+fn report(ctx: &Ctx, req_id: u64, outcome: Result<Value, String>, done: &str) {
+    let event = match &outcome {
+        Ok(response) => match refusal(response) {
+            Some(reason) => PcEvent::error(-8, reason, req_id),
+            None => PcEvent::error(0, done, req_id),
+        },
+        Err(message) => PcEvent::error(-6, message, req_id),
+    };
+    ctx.events.push(event);
+}
 
 pub async fn set_leverage(
     session: Arc<Session>,
-    http: HttpClient,
-    events: EventQueue,
+    ctx: Ctx,
     req_id: u64,
     asset: u32,
     is_cross: bool,
@@ -551,104 +249,7 @@ pub async fn set_leverage(
         is_cross,
         leverage,
     };
-    match sign_and_send(&session, &http, &events, req_id, action, 1).await {
-        Ok(response) => {
-            for outcome in map_batch_outcome(&response, 1, parse_order_status) {
-                if outcome.status == PC_ACK_ERR {
-                    events.push(info_event(req_id, -8, &outcome.err));
-                } else {
-                    events.push(info_event(req_id, 0, "leverage updated"));
-                }
-            }
-        }
-        Err(message) => events.push(info_event(req_id, -6, &message)),
-    }
-}
-
-pub async fn set_iso_margin(
-    session: Arc<Session>,
-    http: HttpClient,
-    events: EventQueue,
-    req_id: u64,
-    asset: u32,
-    delta_usd_1e8: i64,
-) {
-    let action = UpdateIsolatedMarginAction {
-        typ: "updateIsolatedMargin",
-        asset,
-        // `isBuy` has no effect until hedge mode ships; the SDK hardcodes `true`
-        // (03 §"updateIsolatedMargin").
-        is_buy: true,
-        ntli: exchange::scaled_to_ntli(delta_usd_1e8),
-    };
-    match sign_and_send(&session, &http, &events, req_id, action, 1).await {
-        Ok(response) => {
-            for outcome in map_batch_outcome(&response, 1, parse_order_status) {
-                if outcome.status == PC_ACK_ERR {
-                    events.push(info_event(req_id, -8, &outcome.err));
-                } else {
-                    events.push(info_event(req_id, 0, "isolated margin updated"));
-                }
-            }
-        }
-        Err(message) => events.push(info_event(req_id, -6, &message)),
-    }
-}
-
-// ---------------------------------------------------------------------------------
-// pc_schedule_cancel — the dead man's switch
-// ---------------------------------------------------------------------------------
-
-/// `deadline_ms == 0` clears a previously scheduled cancel; otherwise `deadline_ms`
-/// must be at least 5 s in the future (03 §"scheduleCancel") and consumes one of the
-/// 10 daily trigger slots tracked in `session.schedule_cancel_budget` — enforced
-/// client-side so the budget cannot be burned by an automatic heartbeat loop calling
-/// this every ~10 s (07 Phase 5's dead-man's-switch heartbeat).
-pub async fn schedule_cancel(
-    session: Arc<Session>,
-    http: HttpClient,
-    events: EventQueue,
-    req_id: u64,
-    deadline_ms: u64,
-) {
-    let now = now_ms();
-    let time = if deadline_ms == 0 {
-        None
-    } else {
-        if deadline_ms < now.saturating_add(5_000) {
-            events.push(info_event(
-                req_id,
-                -9,
-                "scheduleCancel deadline must be at least 5s in the future",
-            ));
-            return;
-        }
-        if !session.schedule_cancel_budget.try_consume(now) {
-            events.push(info_event(
-                req_id,
-                -9,
-                "scheduleCancel daily trigger budget (10 per UTC day) is exhausted",
-            ));
-            return;
-        }
-        Some(deadline_ms)
-    };
-    let action = ScheduleCancelAction {
-        typ: "scheduleCancel",
-        time,
-    };
-    match sign_and_send(&session, &http, &events, req_id, action, 1).await {
-        Ok(response) => {
-            for outcome in map_batch_outcome(&response, 1, parse_order_status) {
-                if outcome.status == PC_ACK_ERR {
-                    events.push(info_event(req_id, -8, &outcome.err));
-                } else {
-                    events.push(info_event(req_id, 0, "scheduleCancel updated"));
-                }
-            }
-        }
-        Err(message) => events.push(info_event(req_id, -6, &message)),
-    }
+    report(&ctx, req_id, send(&session, &ctx, req_id, action).await, "leverage updated");
 }
 
 #[cfg(test)]
@@ -656,72 +257,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn top_level_error_is_replicated_across_every_expected_slot() {
-        let response = serde_json::json!({"status":"err","response":"L1 error: does not exist."});
-        let outcomes = map_batch_outcome(&response, 3, parse_order_status);
-        assert_eq!(outcomes.len(), 3);
-        assert!(outcomes.iter().all(|o| o.status == PC_ACK_ERR));
-        assert!(outcomes[0].err.contains("does not exist"));
+    fn a_status_array_maps_element_by_element() {
+        let orders = json!({"status": "ok", "response": {"type": "order", "data": {"statuses": [
+            {"resting": {"oid": 77738308}},
+            {"filled": {"totalSz": "0.02", "avgPx": "1891.4", "oid": 77747314}},
+            {"error": "Order must have minimum value of $10."},
+            "waitingForFill", "waitingForTrigger"]}}});
+        let acks = batch_acks(&orders, 5, order_ack);
+        let statuses: Vec<u16> = acks.iter().map(|a| a.status).collect();
+        assert_eq!(
+            statuses,
+            [PC_ACK_RESTING, PC_ACK_FILLED, PC_ACK_ERR, PC_ACK_WAITING_FOR_FILL, PC_ACK_WAITING_FOR_TRIGGER]
+        );
+        assert_eq!((acks[0].oid, acks[1].oid), (77738308, 77747314));
+        assert_eq!((acks[1].filled_sz, acks[1].avg_px), (2_000_000, 189_140_000_000));
+        assert!(acks[2].err.contains("minimum value"));
+
+        let cancels = json!({"status": "ok", "response": {"type": "cancel", "data": {"statuses": [
+            "success", {"error": "Order was never placed, already canceled, or filled."}]}}});
+        let acks = batch_acks(&cancels, 2, cancel_ack);
+        assert_eq!((acks[0].status, acks[1].status), (PC_ACK_SUCCESS, PC_ACK_ERR));
     }
 
     #[test]
-    fn bulk_result_maps_resting_filled_and_error_elements() {
-        let response = serde_json::json!({"status":"ok","response":{"type":"order","data":{"statuses":[
-            {"resting":{"oid":77738308}},
-            {"filled":{"totalSz":"0.02","avgPx":"1891.4","oid":77747314}},
-            {"error":"Order must have minimum value of $10."}
-        ]}}});
-        let outcomes = map_batch_outcome(&response, 3, parse_order_status);
-        assert_eq!(outcomes.len(), 3);
-        assert_eq!(outcomes[0].status, PC_ACK_RESTING);
-        assert_eq!(outcomes[0].oid, 77738308);
-        assert_eq!(outcomes[1].status, PC_ACK_FILLED);
-        assert_eq!(outcomes[1].oid, 77747314);
-        assert_eq!(outcomes[1].avg_px, parse_scaled("1891.4").unwrap());
-        assert_eq!(outcomes[1].filled_sz, parse_scaled("0.02").unwrap());
-        assert_eq!(outcomes[2].status, PC_ACK_ERR);
-        assert!(outcomes[2].err.contains("minimum value"));
+    fn whole_batch_outcomes_are_replicated_for_every_request() {
+        let refused = json!({"status": "err", "response": "L1 error: does not exist."});
+        let acks = batch_acks(&refused, 3, order_ack);
+        assert_eq!(acks.len(), 3);
+        assert!(acks.iter().all(|a| a.status == PC_ACK_ERR && a.err.contains("does not exist")));
+        assert_eq!(refusal(&refused), Some("L1 error: does not exist."));
+
+        let batch_error = json!({"status": "ok", "response": {"type": "order",
+            "data": {"status": {"error": "Order would have immediately matched"}}}});
+        let acks = batch_acks(&batch_error, 2, order_ack);
+        assert_eq!(acks.len(), 2);
+        assert!(acks.iter().all(|a| a.status == PC_ACK_ERR && a.err.contains("immediately matched")));
+
+        let plain_ok = json!({"status": "ok", "response": {"type": "default"}});
+        assert_eq!(batch_acks(&plain_ok, 1, order_ack)[0].status, PC_ACK_SUCCESS);
+        assert_eq!(refusal(&plain_ok), None);
     }
 
     #[test]
-    fn single_batch_error_is_duplicated_across_every_expected_slot() {
-        // Pre-validation rejection shape (03 §8's "Pre-validation" note): one error,
-        // no `statuses[]` array at all.
-        let response = serde_json::json!({"status":"ok","response":{"type":"order",
-            "data":{"status":{"error":"Order would have immediately matched"}}}});
-        let outcomes = map_batch_outcome(&response, 2, parse_order_status);
-        assert_eq!(outcomes.len(), 2);
-        assert!(outcomes
-            .iter()
-            .all(|o| o.status == PC_ACK_ERR && o.err.contains("immediately matched")));
+    fn cancel_all_leaves_out_orders_it_has_no_asset_id_for() {
+        let ctx = Ctx::for_tests(&["BTC", "ETH"]);
+        let open = [
+            json!({"coin": "ETH", "oid": 11, "side": "B", "limitPx": "1", "sz": "1", "timestamp": 1}),
+            json!({"coin": "@107", "oid": 12, "side": "A", "limitPx": "1", "sz": "1", "timestamp": 1}),
+            json!({"coin": "xyz:GOLD", "oid": 13, "side": "A", "limitPx": "1", "sz": "1", "timestamp": 1}),
+        ];
+        let (cancels, skipped) = perp_cancels(&ctx, &open);
+        assert_eq!(skipped, 2);
+        assert_eq!(cancels.iter().map(|c| (c.a, c.o)).collect::<Vec<_>>(), [(1, 11)]);
     }
 
     #[test]
-    fn cancel_success_and_error_strings_map_correctly() {
-        let response = serde_json::json!({"status":"ok","response":{"type":"cancel","data":{"statuses":[
-            "success",
-            {"error":"Order was never placed, already canceled, or filled."}
-        ]}}});
-        let outcomes = map_batch_outcome(&response, 2, parse_cancel_status);
-        assert_eq!(outcomes[0].status, PC_ACK_SUCCESS);
-        assert_eq!(outcomes[1].status, PC_ACK_ERR);
-    }
-
-    #[test]
-    fn default_type_response_maps_to_a_single_success() {
-        let response = serde_json::json!({"status":"ok","response":{"type":"default"}});
-        let outcomes = map_batch_outcome(&response, 1, parse_order_status);
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(outcomes[0].status, PC_ACK_SUCCESS);
-    }
-
-    #[test]
-    fn waiting_statuses_map_to_their_own_ack_codes() {
-        let response = serde_json::json!({"status":"ok","response":{"type":"order","data":{"statuses":[
-            "waitingForFill", "waitingForTrigger"
-        ]}}});
-        let outcomes = map_batch_outcome(&response, 2, parse_order_status);
-        assert_eq!(outcomes[0].status, PC_ACK_WAITING_FOR_FILL);
-        assert_eq!(outcomes[1].status, PC_ACK_WAITING_FOR_TRIGGER);
+    fn an_over_long_venue_error_is_still_a_terminated_string() {
+        let event = Ack::error(&"x".repeat(500)).event(7, 3);
+        let err = unsafe { event.u.ack.err };
+        assert_eq!((event.kind, event.req_id, event.asset), (PC_EV_ORDER_ACK, 7, 3));
+        assert_eq!(err[PC_ERR_LEN - 1], 0);
+        assert_eq!(err.iter().take_while(|c| **c != 0).count(), PC_ERR_LEN - 1);
     }
 }

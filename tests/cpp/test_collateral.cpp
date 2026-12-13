@@ -11,7 +11,7 @@ namespace {
 
 // One coherent mainnet snapshot of the account the collateral bug was measured on -- taken
 // between two clearinghouseState pulls that agreed, so all three payloads describe the same
-// instant (docs/03 §2 shapes):
+// instant:
 //   clearinghouseState     accountValue 9820.495181  totalMarginUsed 5871.93276
 //                          withdrawable 37.463671    crossMaintenanceMarginUsed 733.991595
 //   spotClearinghouseState USDC total 11254.28527    hold 9822.142497
@@ -189,9 +189,9 @@ TEST_CASE("cash_collateral at 1x: an open gain is fully re-locked, so cash track
     // the venue's requirement grows by the whole gain, so withdrawable does not move and cash
     // must equal free margin rather than sitting 385 below it.
     pc_spot spot{};
-    spot.total = 2'385 * kScale;  // 1,385 of perp equity + 1,000 idle
+    spot.total = 2'385 * kScale;               // 1,385 of perp equity + 1,000 idle
     const Usd account_value = 1'385 * kScale;  // 1,000 posted + 385 open gain
-    const Usd free = 1'000 * kScale;  // idle USDC; withdrawable is 0 at 1x
+    const Usd free = 1'000 * kScale;           // idle USDC; withdrawable is 0 at 1x
 
     CHECK(cash_collateral(free, account_value, 385 * kScale, 1'000 * kScale, spot, true) == free);
 }
@@ -200,9 +200,9 @@ TEST_CASE("cash_collateral at 10x: the released part of a gain is spendable, the
     // 10x: a 385 gain grows the requirement by 38.5, so 346.5 lands in withdrawable and free
     // margin overstates real cash by exactly that much.
     pc_spot spot{};
-    spot.total = 148'500'000'000;             // 1,485 = 1,000 idle + 100 posted + 385 gain
-    const Usd account_value = 485 * kScale;   // perp equity only: 100 posted + 385 gain
-    const Usd free = 134'650'000'000;  // 1,000 idle + 346.5 released
+    spot.total = 148'500'000'000;            // 1,485 = 1,000 idle + 100 posted + 385 gain
+    const Usd account_value = 485 * kScale;  // perp equity only: 100 posted + 385 gain
+    const Usd free = 134'650'000'000;        // 1,000 idle + 346.5 released
 
     CHECK(cash_collateral(free, account_value, 385 * kScale, 100 * kScale, spot, true) ==
           1'000 * kScale);

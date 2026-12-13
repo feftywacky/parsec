@@ -5,13 +5,10 @@
 #include <type_traits>
 namespace pc {
 
-// Single-producer/single-consumer lock-free ring buffer (docs/05-ui.md §5.2 "SPSC ring --
-// fills, acks, toasts"): for streams where *every* item matters, unlike SnapshotSlot where
-// only the latest value matters. Capacity is one larger than the usable slot count so
-// head == tail unambiguously means empty (the classic SPSC ring trick -- no separate "full"
-// flag or size counter to keep in sync). try_push() returning false is backpressure the
-// producer must handle (drop-and-count, per docs/02 §4.1), never a signal to grow the buffer:
-// every ring is preallocated at startup so steady-state push/pop never allocates.
+// A lock-free ring for one producer thread and one consumer thread, for streams where every
+// item matters. It holds Capacity - 1 items, so that head == tail always means empty.
+// try_push() returning false is backpressure for the producer to handle: the ring is
+// preallocated and never grows.
 template <typename T, std::size_t Capacity>
 class SpscRing {
     static_assert(Capacity > 1);

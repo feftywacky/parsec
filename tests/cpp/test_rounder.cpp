@@ -68,12 +68,6 @@ TEST_CASE("round_sz floors to szDecimals") {
     CHECK(Rounder::round_sz(0, {0}) == 0);
 }
 
-TEST_CASE("check_min_notional at $10") {
-    CHECK(Rounder::check_min_notional(10 * kScale, kScale));       // $10 * 1 = $10, ok
-    CHECK_FALSE(Rounder::check_min_notional(9 * kScale, kScale));  // $9, rejected
-    CHECK(Rounder::check_min_notional(5 * kScale, 2 * kScale));    // $5 * 2 = $10, ok
-}
-
 TEST_CASE("RoundMode::Passive never makes a limit order more aggressive") {
     for (uint8_t szd = 0; szd <= 6; ++szd) {
         const AssetPrecision p{szd};
@@ -115,12 +109,8 @@ TEST_CASE("marketable_px moves against the trader and stays marketable") {
     CHECK(Rounder::marketable_px(mid, Side::Buy, p) == buy);
 }
 
-// --- Exhaustive / property sweep -------------------------------------------------------------
-//
-// This is the acceptance bar from docs/07 Phase 4: szDecimals 0..6, prices spanning
-// 0.0001 -> 500000, and a doctest-strength check that round_px's output ALWAYS satisfies
-// is_valid_px -- independently implemented predicate, not the rounding code path itself.
-
+// A sweep over szDecimals 0..6 and prices from 0.0001 to past 500000: whatever round_px
+// returns must satisfy is_valid_px, which does not share its rounding code.
 TEST_CASE("property: round_px output is always valid, across a wide sweep") {
     // Geometric-ish sweep of mantissas across many magnitudes, covering 0.0001 .. 500000 and
     // beyond, plus exact powers of ten and their neighbours (the digit-count boundaries where

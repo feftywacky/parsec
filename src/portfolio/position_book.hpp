@@ -7,15 +7,12 @@ namespace pc::portfolio {
 
 struct Position {
     bool active{};
-    // Dense asset index this position belongs to. PositionBook is keyed by it, but the UI
-    // snapshot compacts the sparse table into a list, so the row has to carry its own id --
-    // otherwise every positions/fills table renders without a symbol.
+    // Carried by the row itself: the UI is handed a compacted list, not this table.
     uint32_t asset{PC_ASSET_NONE};
     pc_position value{};
 };
 
-// Flat, fixed-size table keyed by asset id (not a map) so apply()/find() are branch-predictable
-// O(1) with no allocation on the hot event-processing path.
+// A fixed table keyed by asset index: no allocation or hashing on the event path.
 class PositionBook {
 public:
     static constexpr size_t kMaxAssets = 512;

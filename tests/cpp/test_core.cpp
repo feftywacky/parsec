@@ -9,10 +9,10 @@ TEST_CASE("book replaces snapshots and calculates sweeps") {
     pc_l2 update{};
     update.n_bid = 2;
     update.n_ask = 2;
-    update.bids[0] = {10000000000LL, 200000000, 1, 0};
-    update.bids[1] = {9900000000LL, 300000000, 1, 0};
-    update.asks[0] = {10100000000LL, 100000000, 1, 0};
-    update.asks[1] = {10200000000LL, 300000000, 1, 0};
+    update.bids[0] = {10000000000LL, 200000000};
+    update.bids[1] = {9900000000LL, 300000000};
+    update.asks[0] = {10100000000LL, 100000000};
+    update.asks[1] = {10200000000LL, 300000000};
     pc::md::L2Book book;
     book.apply(update, 1, 2);
     CHECK(book.mid() == 10050000000LL);

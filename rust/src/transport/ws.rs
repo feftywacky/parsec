@@ -1,98 +1,142 @@
+//! The market-data WebSocket: bbo, the `l2` diff book, trades, asset context and candles for
+//! whatever the engine subscribes. Reconnects with jittered backoff and replays every live
+//! subscription; `PC_EV_CONN` carries connection state and ping round trips.
+use crate::codec::{integer, number, string};
+use crate::ffi::{queue::EventQueue, types::*};
 use crate::transport::backoff::Backoff;
-use crate::{
-    codec::{
-        decimal::{parse_scaled, parse_scaled_stat_rounded},
-        ws_msg::{integer, string},
-    },
-    ffi::{queue::EventQueue, types::*},
-    universe::SharedRegistry,
-};
+use crate::universe::SharedRegistry;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
-type Socket =
+pub(crate) type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Mirrors PC_STREAM_* in include/parsec/parsec.h.
-const PC_STREAM_BBO: u32 = 1 << 0;
-const PC_STREAM_L2: u32 = 1 << 1;
-const PC_STREAM_L2_FAST: u32 = 1 << 2;
-const PC_STREAM_TRADES: u32 = 1 << 3;
-const PC_STREAM_ASSET_CTX: u32 = 1 << 4;
-const PC_STREAM_CANDLE: u32 = 1 << 6;
-
-/// Unanswered pings before the socket is considered dead. At the 5s ping cadence this is a
-/// ~30s window, in the same ballpark as the two-missed-pong rule it replaces had at 50s, and
-/// the 60s idle-message backstop below still covers a socket that goes quiet another way.
-const PING_TEARDOWN_COUNT: u32 = 6;
-
-/// The venue replays the last 30 trades on every `trades` subscribe (03 §W2.0/§W8 #12), so a
-/// reconnect would otherwise duplicate the whole tail of the tape.
-const TRADE_DEDUPE_WINDOW: usize = 256;
-
-#[derive(Clone)]
-pub enum Command {
-    Subscribe {
-        id: u64,
-        coin: String,
-        mask: u32,
-        interval: u8,
-        book: BookAggregation,
-    },
-    Unsubscribe {
-        id: u64,
-        coin: String,
-        mask: u32,
-        interval: u8,
-        book: BookAggregation,
-    },
+pub(crate) fn endpoint(mainnet: bool) -> &'static str {
+    if mainnet {
+        "wss://api.hyperliquid.xyz/ws"
+    } else {
+        "wss://api.hyperliquid-testnet.xyz/ws"
+    }
 }
 
-/// Price-granularity parameters for the `l2Book` subscriptions. The venue aggregates the book
-/// server-side and still returns its full 20 levels at the coarser step, which is the only way
-/// to fill a ladder past the ~$19 span 5-significant-figure levels cover on BTC. `None` means
-/// the wire field is sent as `null` (the venue's native granularity).
-///
-/// These must be carried on Unsubscribe as well as Subscribe: the venue matches an
-/// unsubscribe against the exact subscription payload, so unsubscribing a `nSigFigs: 4` book
-/// with `nSigFigs: null` silently leaves the old subscription running and the ladder then
-/// receives two different granularities on the same channel.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct BookAggregation {
+pub(crate) async fn send(socket: &mut Socket, method: &str, subscription: &Value) -> bool {
+    let request = json!({"method": method, "subscription": subscription});
+    socket.send(Message::Text(request.to_string())).await.is_ok()
+}
+
+/// Ping bookkeeping shared by both sockets. Protocol pings double as the latency probe; a
+/// socket is declared dead after `teardown` unanswered pings or 60 s of total silence (the
+/// venue itself drops a connection it has not written to for 60 s).
+pub(crate) struct Heartbeat {
+    teardown: u32,
+    outstanding: u32,
+    sent_at: Option<Instant>,
+    last_message: Instant,
+}
+
+impl Heartbeat {
+    pub(crate) fn new(teardown: u32) -> Self {
+        Self {
+            teardown,
+            outstanding: 0,
+            sent_at: None,
+            last_message: Instant::now(),
+        }
+    }
+
+    /// Sends a ping; false means the connection should be torn down.
+    pub(crate) async fn ping(&mut self, socket: &mut Socket) -> bool {
+        if self.outstanding >= self.teardown
+            || self.last_message.elapsed() > Duration::from_secs(60)
+            || socket.send(Message::Ping(Vec::new())).await.is_err()
+        {
+            return false;
+        }
+        // Pongs are not matched to pings, so only the oldest unanswered one is timed.
+        self.sent_at.get_or_insert_with(Instant::now);
+        self.outstanding += 1;
+        true
+    }
+
+    pub(crate) fn on_message(&mut self) {
+        self.last_message = Instant::now();
+    }
+
+    /// Returns the round trip in microseconds if a ping was outstanding.
+    pub(crate) fn on_pong(&mut self) -> Option<u32> {
+        self.on_message();
+        self.outstanding = 0;
+        let sent = self.sent_at.take()?;
+        Some(sent.elapsed().as_micros().min(u32::MAX as u128) as u32)
+    }
+}
+
+/// One `pc_subscribe` / `pc_unsubscribe` call. `interval` applies to the candle stream,
+/// `n_sig_figs` / `mantissa` (None = the venue's native tick) to the book.
+pub struct Subscription {
+    pub coin: String,
+    pub mask: u32,
+    pub interval: u8,
     pub n_sig_figs: Option<u8>,
     pub mantissa: Option<u8>,
 }
-impl Command {
-    pub fn with_id(mut self, id: u64) -> Self {
-        match &mut self {
-            Self::Subscribe { id: slot, .. } | Self::Unsubscribe { id: slot, .. } => *slot = id,
-        };
-        self
-    }
+
+pub enum Command {
+    Subscribe(Subscription),
+    Unsubscribe(Subscription),
 }
-/// Bounded most-recent-tid set for the 30-trade backfill dedupe. A ring plus a hash set keeps
-/// membership O(1) while bounding memory -- the tape only ever needs to recognise the recent
-/// past, so the oldest tid is evicted once the window is full.
+
+/// The wire subscriptions a request expands to. The venue matches an unsubscribe against the
+/// exact payload, so both directions are built here.
+fn payloads(sub: &Subscription) -> Vec<Value> {
+    let coin = &sub.coin;
+    let mut out = Vec::new();
+    if sub.mask & PC_STREAM_BBO != 0 {
+        out.push(json!({"type": "bbo", "coin": coin}));
+    }
+    if sub.mask & PC_STREAM_L2 != 0 {
+        // The diff-based book: one 20-level snapshot, then a diff every ~0.5 s. The plain
+        // `l2Book` snapshot feed only refreshes every ~12 s.
+        out.push(json!({"type": "l2", "c": coin, "s": sub.n_sig_figs, "m": sub.mantissa}));
+    }
+    if sub.mask & PC_STREAM_TRADES != 0 {
+        out.push(json!({"type": "trades", "coin": coin}));
+    }
+    if sub.mask & PC_STREAM_ASSET_CTX != 0 {
+        out.push(json!({"type": "activeAssetCtx", "coin": coin}));
+    }
+    if sub.mask & PC_STREAM_CANDLE != 0 {
+        if let Some((_, name, _)) = VENUE_INTERVALS.iter().find(|(id, ..)| *id == sub.interval) {
+            out.push(json!({"type": "candle", "coin": coin, "interval": name}));
+        }
+    }
+    out
+}
+
+/// Remembers recent trade ids: every `trades` subscribe replays the last prints, so a
+/// reconnect would otherwise duplicate the tail of the tape.
 #[derive(Default)]
 struct TradeDedupe {
-    seen: std::collections::HashSet<u64>,
-    order: std::collections::VecDeque<u64>,
+    seen: HashSet<u64>,
+    order: VecDeque<u64>,
 }
 
 impl TradeDedupe {
-    /// Returns true if this tid is new (and records it), false if it is a replay.
-    fn insert(&mut self, tid: u64) -> bool {
+    fn is_new(&mut self, tid: u64) -> bool {
         if tid == 0 {
-            return true; // no tid to dedupe on; never suppress
+            return true;
         }
         if !self.seen.insert(tid) {
             return false;
         }
         self.order.push_back(tid);
-        if self.order.len() > TRADE_DEDUPE_WINDOW {
+        if self.order.len() > 256 {
             if let Some(old) = self.order.pop_front() {
                 self.seen.remove(&old);
             }
@@ -101,527 +145,484 @@ impl TradeDedupe {
     }
 }
 
-#[derive(Clone)]
-struct Subscription {
-    coin: String,
-    mask: u32,
-    interval: u8,
-    book: BookAggregation,
+/// One coin's book as maintained from the `l2` feed: bids descending, asks ascending.
+#[derive(Default)]
+struct Book {
+    sides: [Vec<PcLevel>; 2],
+    time: u64,
 }
+
+impl Book {
+    fn from_snapshot(snapshot: &Value) -> Option<Self> {
+        let levels = snapshot.get("levels")?.as_array()?;
+        let side = |i: usize| -> Vec<PcLevel> {
+            levels
+                .get(i)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|level| PcLevel {
+                    px: number(level, "px"),
+                    sz: number(level, "sz"),
+                })
+                .collect()
+        };
+        let book = Self {
+            sides: [side(0), side(1)],
+            time: integer(snapshot, "time").unwrap_or(0),
+        };
+        book.is_consistent().then_some(book)
+    }
+
+    /// Applies one diff: drop the levels at the `r` indexes of the previous book, then insert
+    /// or replace the `l` levels by price. False means the diff does not fit this book.
+    fn apply(&mut self, diff: &Value) -> bool {
+        for (i, side) in self.sides.iter_mut().enumerate() {
+            let mut removed: Vec<usize> = diff["r"][i]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|index| index.as_u64().map(|v| v as usize))
+                .collect();
+            removed.sort_unstable();
+            removed.dedup();
+            for &index in removed.iter().rev() {
+                if index >= side.len() {
+                    return false;
+                }
+                side.remove(index);
+            }
+            // Negating bid prices lets one ascending search serve both sides.
+            let key = |px: i64| if i == 0 { -px } else { px };
+            for update in diff["l"][i].as_array().into_iter().flatten() {
+                let level = PcLevel {
+                    px: number(update, "p"),
+                    sz: number(update, "s"),
+                };
+                match (side.binary_search_by_key(&key(level.px), |l| key(l.px)), level.sz > 0) {
+                    (Ok(at), true) => side[at] = level,
+                    (Ok(at), false) => drop(side.remove(at)),
+                    (Err(at), true) => side.insert(at, level),
+                    (Err(_), false) => {}
+                }
+            }
+        }
+        self.time = integer(diff, "t").unwrap_or(self.time);
+        self.is_consistent()
+    }
+
+    /// Strictly ordered, positive, uncrossed and of plausible depth. Diffs carry no sequence
+    /// number, so this is how a missed or foreign diff is noticed.
+    fn is_consistent(&self) -> bool {
+        let ordered = |side: &[PcLevel], ascending: bool| {
+            side.iter().all(|l| l.px > 0 && l.sz > 0)
+                && side.windows(2).all(|w| (w[0].px < w[1].px) == ascending && w[0].px != w[1].px)
+        };
+        let [bids, asks] = &self.sides;
+        let crossed = matches!((bids.first(), asks.first()), (Some(b), Some(a)) if b.px >= a.px);
+        ordered(bids, false)
+            && ordered(asks, true)
+            && !crossed
+            && bids.len().max(asks.len()) <= 2 * PC_MAX_LEVELS
+    }
+
+    fn event(&self, asset: u32) -> PcEvent {
+        let mut l2 = PcL2 {
+            n_bid: self.sides[0].len().min(PC_MAX_LEVELS) as u8,
+            n_ask: self.sides[1].len().min(PC_MAX_LEVELS) as u8,
+            bids: [PcLevel::default(); PC_MAX_LEVELS],
+            asks: [PcLevel::default(); PC_MAX_LEVELS],
+        };
+        l2.bids[..l2.n_bid as usize].copy_from_slice(&self.sides[0][..l2.n_bid as usize]);
+        l2.asks[..l2.n_ask as usize].copy_from_slice(&self.sides[1][..l2.n_ask as usize]);
+        PcEvent::new(PC_EV_L2_BOOK, asset, self.time, 0, PcEventUnion { l2 })
+    }
+}
+
+/// A compressed diff is base64 of raw DEFLATE (no zlib header) over the diff's JSON.
+fn inflate_diff(encoded: &str) -> Option<Value> {
+    let compressed = BASE64.decode(encoded).ok()?;
+    let bytes = miniz_oxide::inflate::decompress_to_vec_with_limit(&compressed, 1 << 20).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Decodes venue messages into events. Holds the per-coin books and the trade dedupe window,
+/// both of which must outlive a single message.
+struct Feed {
+    events: EventQueue,
+    registry: SharedRegistry,
+    seen_trades: TradeDedupe,
+    books: HashMap<String, Book>,
+}
+
+impl Feed {
+    /// Handles one text frame. Returns a coin whose book must be re-snapshotted because a
+    /// diff did not apply cleanly.
+    fn on_text(&mut self, text: &str) -> Option<String> {
+        let Ok(message) = serde_json::from_str::<Value>(text) else {
+            // The venue greets a new connection with a bare, non-JSON line.
+            if !text.starts_with("Websocket connection") {
+                self.events.push(PcEvent::error(-4, "non-JSON frame from venue", 0));
+            }
+            return None;
+        };
+        let data = message.get("data").unwrap_or(&Value::Null);
+        let asset = |coin: &str| self.registry.index_of(coin);
+        let coin = string(data, "coin").or_else(|| string(data, "s")).unwrap_or("");
+        let time = integer(data, "time").unwrap_or(0);
+        match string(&message, "channel").unwrap_or("") {
+            "l2" => return self.on_l2(data),
+            "bbo" => {
+                let level = |i: usize| {
+                    data.get("bbo")?.get(i).filter(|l| !l.is_null()).map(|l| PcLevel {
+                        px: number(l, "px"),
+                        sz: number(l, "sz"),
+                    })
+                };
+                let (bid, ask) = (level(0), level(1));
+                let bbo = PcBbo {
+                    bid: bid.unwrap_or_default(),
+                    ask: ask.unwrap_or_default(),
+                    has_bid: bid.is_some(),
+                    has_ask: ask.is_some(),
+                };
+                self.events
+                    .push(PcEvent::new(PC_EV_BBO, asset(coin), time, 0, PcEventUnion { bbo }));
+            }
+            // `data` is an array here, so the coin is read from each print.
+            "trades" => {
+                for print in data.as_array().into_iter().flatten() {
+                    let tid = integer(print, "tid").unwrap_or(0);
+                    if !self.seen_trades.is_new(tid) {
+                        continue;
+                    }
+                    let time_ms = integer(print, "time").unwrap_or(0);
+                    let trade = PcTrade {
+                        px: number(print, "px"),
+                        sz: number(print, "sz"),
+                        tid,
+                        time_ms,
+                        is_buy: (string(print, "side") == Some("B")) as u8,
+                    };
+                    let asset = self.registry.index_of(string(print, "coin").unwrap_or(""));
+                    self.events
+                        .push(PcEvent::new(PC_EV_TRADE, asset, time_ms, 0, PcEventUnion { trade }));
+                }
+            }
+            "activeAssetCtx" => {
+                let ctx = data.get("ctx").unwrap_or(&Value::Null);
+                let asset_ctx = PcAssetCtx {
+                    mark: number(ctx, "markPx"),
+                    oracle: number(ctx, "oraclePx"),
+                    mid: number(ctx, "midPx"),
+                    prev_day: number(ctx, "prevDayPx"),
+                    day_ntl_vlm: number(ctx, "dayNtlVlm"),
+                    open_interest: number(ctx, "openInterest"),
+                    funding_1e8: number(ctx, "funding"),
+                };
+                // The payload has no timestamp of its own; stamp it on arrival.
+                let now = crate::ffi::actions::now_ms();
+                self.events.push(PcEvent::new(
+                    PC_EV_ASSET_CTX,
+                    asset(coin),
+                    now,
+                    0,
+                    PcEventUnion { asset_ctx },
+                ));
+            }
+            "candle" => {
+                let interval = VENUE_INTERVALS
+                    .iter()
+                    .find(|(_, name, _)| Some(*name) == string(data, "i"))
+                    .map(|(id, ..)| *id);
+                if let Some(interval) = interval {
+                    let open_ms = integer(data, "t").unwrap_or(0);
+                    let close_ms = integer(data, "T").unwrap_or(open_ms);
+                    let candle = PcCandle {
+                        open_ms,
+                        close_ms,
+                        o: number(data, "o"),
+                        h: number(data, "h"),
+                        l: number(data, "l"),
+                        c: number(data, "c"),
+                        v: number(data, "v"),
+                        n: integer(data, "n").unwrap_or(0) as u32,
+                        interval,
+                    };
+                    self.events.push(PcEvent::new(
+                        PC_EV_CANDLE,
+                        asset(coin),
+                        close_ms,
+                        0,
+                        PcEventUnion { candle },
+                    ));
+                }
+            }
+            "error" => {
+                let reason = data.as_str().unwrap_or("unknown market-socket error");
+                // Replaying a subscription the venue still holds is harmless.
+                if !reason.starts_with("Already ") {
+                    self.events.push(PcEvent::error(-13, reason, 0));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// `data` is `{"s": snapshot}`, `{"u": diff}` or `{"c": compressed diff}`.
+    fn on_l2(&mut self, data: &Value) -> Option<String> {
+        if let Some(snapshot) = data.get("s") {
+            let coin = string(snapshot, "coin")?;
+            let book = Book::from_snapshot(snapshot)?;
+            self.events.push(book.event(self.registry.index_of(coin)));
+            self.books.insert(coin.to_string(), book);
+            return None;
+        }
+        let inflated;
+        let diff = match data.get("u") {
+            Some(diff) => diff,
+            None => {
+                inflated = inflate_diff(string(data, "c")?)?;
+                &inflated
+            }
+        };
+        let coin = string(diff, "c")?;
+        // No book: the coin was unsubscribed, or is waiting on a fresh snapshot.
+        let book = self.books.get_mut(coin)?;
+        if integer(diff, "t").is_some_and(|t| t < book.time) {
+            return None;
+        }
+        if book.apply(diff) {
+            self.events.push(book.event(self.registry.index_of(coin)));
+            return None;
+        }
+        self.books.remove(coin);
+        Some(coin.to_string())
+    }
+}
+
 pub async fn run(
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: EventQueue,
     mainnet: bool,
     registry: SharedRegistry,
 ) {
-    let endpoint = if mainnet {
-        "wss://api.hyperliquid.xyz/ws"
-    } else {
-        "wss://api.hyperliquid-testnet.xyz/ws"
+    // Exact wire payloads currently wanted; replayed on every connect.
+    let mut wanted: Vec<Value> = Vec::new();
+    let mut feed = Feed {
+        events: events.clone(),
+        registry,
+        seen_trades: TradeDedupe::default(),
+        books: HashMap::new(),
     };
-    let mut subscriptions: HashMap<(String, u32, u8), Subscription> = HashMap::new();
-    // Deliberately outside the connect loop: the backfill dedupe only earns its keep across a
-    // reconnect, which is precisely when the venue replays the last 30 trades.
-    let mut seen_trades = TradeDedupe::default();
     let mut backoff = Backoff::default();
     let mut reconnects: u32 = 0;
     loop {
-        match tokio_tungstenite::connect_async(endpoint).await {
+        match tokio_tungstenite::connect_async(endpoint(mainnet)).await {
             Ok((mut socket, _)) => {
                 reconnects = 0;
                 backoff.reset();
-                emit_conn(&events, SOCK_MARKET, CONN_CONNECTED, reconnects);
-                for sub in subscriptions.values() {
-                    subscribe(&mut socket, sub).await;
+                events.push(PcEvent::conn(PC_SOCK_MARKET, PC_CONN_CONNECTED, 0, 0));
+                feed.books.clear();
+                for payload in &wanted {
+                    send(&mut socket, "subscribe", payload).await;
                 }
-                // Pings double as the latency probe, so they run on a 5s cadence rather than
-                // the old 50s: a ping frame is a few bytes, and a round-trip figure that
-                // refreshes once a minute is not a readout a trader can act on. The
-                // dead-connection rule is expressed in wall time rather than ping count so
-                // shortening the interval does not make teardown hair-trigger.
-                let mut ping = tokio::time::interval(Duration::from_secs(5));
-                let mut ping_sent_at: Option<tokio::time::Instant> = None;
-                let mut idle = tokio::time::interval(Duration::from_secs(5));
-                let mut last_message = tokio::time::Instant::now();
-                let mut pings_outstanding: u32 = 0;
-                loop {
-                    tokio::select! {
-                        command = commands.recv() => match command {
-                            Some(Command::Subscribe { id, coin, mask, interval, book }) => {
-                                let sub = Subscription { coin, mask, interval, book };
-                                subscriptions.insert((sub.coin.clone(), mask, interval), sub.clone());
-                                subscribe(&mut socket, &sub).await;
-                                events.push(PcEvent::error(0, "subscription accepted", id));
-                            }
-                            Some(Command::Unsubscribe { id, coin, mask, interval, book }) => {
-                                let sub = Subscription { coin: coin.clone(), mask, interval, book };
-                                subscriptions.remove(&(coin, mask, interval));
-                                unsubscribe(&mut socket, &sub).await;
-                                events.push(PcEvent::error(0, "unsubscription accepted", id));
-                            }
-                            None => return,
-                        },
-                        _ = ping.tick() => {
-                            // 04 §4: tear down after two unanswered pongs rather than waiting
-                            // for the server to close. The 60 s idle clock below is the
-                            // server->client backstop; this catches a half-open socket where
-                            // our writes still succeed locally.
-                            if pings_outstanding >= PING_TEARDOWN_COUNT {
-                                break;
-                            }
-                            if socket.send(Message::Ping(Vec::new())).await.is_err() {
-                                break;
-                            }
-                            // Only the oldest unanswered ping is timed: pongs are not
-                            // correlated to a specific ping here, so timing the newest would
-                            // under-report RTT whenever one goes missing.
-                            if ping_sent_at.is_none() {
-                                ping_sent_at = Some(tokio::time::Instant::now());
-                            }
-                            pings_outstanding += 1;
-                        }
-                        _ = idle.tick() => {
-                            if last_message.elapsed() > Duration::from_secs(60) {
-                                break;
-                            }
-                        }
-                        frame = socket.next() => match frame {
-                            Some(Ok(Message::Text(text))) => {
-                                last_message = tokio::time::Instant::now();
-                                match serde_json::from_str::<Value>(&text) {
-                                    Ok(value) => {
-                                        parse_event(&events, value, &registry, &mut seen_trades)
-                                    }
-                                    // The venue still emits a bare, non-JSON greeting frame
-                                    // ("Websocket connection established.") on some paths
-                                    // (04 §4). It is not an error and must not be surfaced as
-                                    // one; anything else non-JSON is worth reporting once.
-                                    Err(_) if text.starts_with("Websocket connection") => {}
-                                    Err(_) => events.push(PcEvent::error(
-                                        -4,
-                                        "non-JSON frame from venue",
-                                        0,
-                                    )),
-                                }
-                            }
-                            Some(Ok(Message::Ping(payload))) => {
-                                let _ = socket.send(Message::Pong(payload)).await;
-                            }
-                            Some(Ok(Message::Pong(_))) => {
-                                last_message = tokio::time::Instant::now();
-                                pings_outstanding = 0;
-                                if let Some(sent) = ping_sent_at.take() {
-                                    let rtt = sent.elapsed().as_micros().min(u32::MAX as u128);
-                                    emit_conn_rtt(
-                                        &events,
-                                        SOCK_MARKET,
-                                        CONN_CONNECTED,
-                                        reconnects,
-                                        rtt as u32,
-                                    );
-                                }
-                            }
-                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                            _ => {}
-                        }
-                    }
+                if !serve(&mut socket, &mut commands, &mut wanted, &mut feed).await {
+                    return;
                 }
             }
-            Err(error) => events.push(PcEvent::error(
-                -3,
-                &format!("websocket connect failed: {error}"),
-                0,
-            )),
+            Err(error) => {
+                events.push(PcEvent::error(-3, &format!("websocket connect failed: {error}"), 0))
+            }
         }
-        // Two distinct states, deliberately: the UI greys the affected panel the instant the
-        // socket drops, then shows a reconnecting badge for the backoff window (02 §8).
-        emit_conn(&events, SOCK_MARKET, CONN_DISCONNECTED, reconnects);
+        events.push(PcEvent::conn(PC_SOCK_MARKET, PC_CONN_DISCONNECTED, reconnects, 0));
         reconnects = reconnects.saturating_add(1);
-        emit_conn(&events, SOCK_MARKET, CONN_RECONNECTING, reconnects);
-        // Jittered exponential backoff, 0.5 s -> 30 s (02 §8). The jitter keeps many clients
-        // from retrying a recovering endpoint in lockstep.
+        events.push(PcEvent::conn(PC_SOCK_MARKET, PC_CONN_RECONNECTING, reconnects, 0));
         tokio::time::sleep(Duration::from_millis(backoff.next_ms())).await;
     }
 }
-/// Mirrors PC_SOCK_* / PC_CONN_* in include/parsec/parsec.h.
-const SOCK_MARKET: u8 = 0;
-const CONN_DISCONNECTED: u8 = 0;
-const CONN_CONNECTED: u8 = 1;
-const CONN_RECONNECTING: u8 = 2;
 
-fn emit_conn(events: &EventQueue, socket: u8, state: u8, reconnects: u32) {
-    emit_conn_rtt(events, socket, state, reconnects, 0)
-}
-
-fn emit_conn_rtt(events: &EventQueue, socket: u8, state: u8, reconnects: u32, rtt_us: u32) {
-    events.push(PcEvent {
-        kind: 12,
-        flags: 0,
-        asset: PC_ASSET_NONE,
-        req_id: 0,
-        exch_time_ms: 0,
-        recv_time_ns: crate::ffi::monotonic_ns(),
-        u: PcEventUnion {
-            conn: PcConn {
-                socket,
-                state,
-                reconnects,
-                rtt_us,
-            },
-        },
-    });
-}
-/// The venue's interval strings, indexed by PC_IV_* (include/parsec/parsec.h). The sub-minute
-/// ids map to "1m": the venue has no seconds candles, and those series are folded from the
-/// trades stream on the C++ side, so a `candle` subscription is never issued for them (the
-/// engine does not call subscribe with a sub-minute id at all -- this is a floor, not a path).
-const INTERVALS: [&str; PC_IV_COUNT as usize] = [
-    "1m", "1m", "1m", "1m", "1m", "5m", "15m", "30m", "1h", "4h", "1d",
-];
-
-fn interval_str(interval: u8) -> &'static str {
-    INTERVALS.get(interval as usize).copied().unwrap_or("1m")
-}
-
-/// Every subscription payload implied by a mask, in one place so subscribe and unsubscribe
-/// can never drift apart. Mask bits mirror PC_STREAM_* in include/parsec/parsec.h.
-fn subscription_payloads(sub: &Subscription) -> Vec<Value> {
-    let mut out = Vec::new();
-    if sub.mask & PC_STREAM_BBO != 0 {
-        out.push(json!({"type": "bbo", "coin": sub.coin}));
-    }
-    if sub.mask & PC_STREAM_L2 != 0 {
-        out.push(json!({"type": "l2Book", "coin": sub.coin,
-                        "nSigFigs": sub.book.n_sig_figs, "mantissa": sub.book.mantissa}));
-    }
-    if sub.mask & PC_STREAM_L2_FAST != 0 {
-        // The two l2Book subscriptions run at the SAME price granularity on purpose: the fast
-        // one is 5 levels at ~536ms and the default 20 at ~5.4s, so the fast feed is what keeps
-        // the top of the ladder live while the default feed fills the tail. Measured on
-        // mainnet BTC, `fast:true` composes with `nSigFigs` -- aggregating server-side does not
-        // cost the fast cadence.
-        out.push(json!({"type": "l2Book", "coin": sub.coin, "fast": true,
-                        "nSigFigs": sub.book.n_sig_figs, "mantissa": sub.book.mantissa}));
-    }
-    if sub.mask & PC_STREAM_TRADES != 0 {
-        out.push(json!({"type": "trades", "coin": sub.coin}));
-    }
-    if sub.mask & PC_STREAM_ASSET_CTX != 0 {
-        out.push(json!({"type": "activeAssetCtx", "coin": sub.coin}));
-    }
-    if sub.mask & PC_STREAM_CANDLE != 0 {
-        out.push(
-            json!({"type": "candle", "coin": sub.coin, "interval": interval_str(sub.interval)}),
-        );
-    }
-    out
-}
-
-async fn subscribe(socket: &mut Socket, sub: &Subscription) {
-    for payload in subscription_payloads(sub) {
-        let request = json!({"method": "subscribe", "subscription": payload});
-        let _ = socket.send(Message::Text(request.to_string())).await;
-    }
-}
-
-/// Unsubscribes exactly the streams the mask names. This previously sent a single hardcoded
-/// `bbo` unsubscribe regardless of the mask, so every other stream stayed live on the socket
-/// and kept billing against the connection's subscription cap.
-async fn unsubscribe(socket: &mut Socket, sub: &Subscription) {
-    for payload in subscription_payloads(sub) {
-        let request = json!({"method": "unsubscribe", "subscription": payload});
-        let _ = socket.send(Message::Text(request.to_string())).await;
-    }
-}
-
-/// Dense asset index for a coin, resolved from the `meta` universe (03 "Asset ID encoding
-/// -- critical"). This used to be derived from the *sorted position of the coin among the
-/// current subscriptions*, which silently reassigned indices whenever a subscription was
-/// added or dropped, misattributing every subsequent event. The registry is the only correct
-/// source; before `meta` lands it returns ASSET_NONE, which every consumer already handles.
-fn asset_for(coin: &str, registry: &SharedRegistry) -> u32 {
-    if coin.is_empty() {
-        return PC_ASSET_NONE;
-    }
-    registry.index_of(coin)
-}
-
-fn base(kind: u16, asset: u32, time: u64) -> PcEvent {
-    PcEvent {
-        kind,
-        flags: 0,
-        asset,
-        req_id: 0,
-        exch_time_ms: time,
-        recv_time_ns: crate::ffi::monotonic_ns(),
-        u: unsafe { std::mem::zeroed() },
-    }
-}
-/// Strict parse: rejects >8 decimals rather than truncating. Use for anything that can reach
-/// an order (`px`, `sz`) -- all <=6 decimals on the wire.
-fn number(v: &Value, key: &str) -> i64 {
-    string(v, key)
-        .and_then(|s| parse_scaled(s).ok())
-        .unwrap_or(0)
-}
-
-/// Rounding parse for DISPLAY-ONLY statistics. `funding`, `openInterest`, `dayNtlVlm`,
-/// `premium` and `dayBaseVlm` arrive with 10 decimal places (measured -- docs/09 §2), so the
-/// strict parser rejects them and they silently became 0, blanking the instrument strip.
-/// Never use this for a price or size.
-fn stat_number(v: &Value, key: &str) -> i64 {
-    string(v, key)
-        .and_then(|s| parse_scaled_stat_rounded(s).ok())
-        .unwrap_or(0)
-}
-fn parse_event(
-    events: &EventQueue,
-    value: Value,
-    registry: &SharedRegistry,
-    seen_trades: &mut TradeDedupe,
-) {
-    let channel = string(&value, "channel").unwrap_or("");
-    let data = value.get("data").unwrap_or(&Value::Null);
-    // NOTE: `trades` is the one channel whose `data` is an ARRAY, so this top-level lookup
-    // finds nothing there and its arm below resolves the coin per element instead. Every other
-    // channel carries the coin on the data object.
-    let coin = string(data, "coin")
-        .or_else(|| string(data, "name"))
-        .or_else(|| string(data, "s"))
-        .unwrap_or("");
-    let asset = asset_for(coin, registry);
-    let time = integer(data, "time").unwrap_or(0);
-    match channel {
-        "bbo" => {
-            let mut event = base(2, asset, time);
-            let mut bbo = PcBbo {
-                bid: PcLevel::default(),
-                ask: PcLevel::default(),
-                has_bid: false,
-                has_ask: false,
-            };
-            if let Some(level) = data.get("bbo").and_then(|x| x.get(0)) {
-                bbo.bid = PcLevel {
-                    px: number(level, "px"),
-                    sz: number(level, "sz"),
-                    n: 0,
-                    _pad: 0,
-                };
-                bbo.has_bid = true;
-            }
-            if let Some(level) = data.get("bbo").and_then(|x| x.get(1)) {
-                bbo.ask = PcLevel {
-                    px: number(level, "px"),
-                    sz: number(level, "sz"),
-                    n: 0,
-                    _pad: 0,
-                };
-                bbo.has_ask = true;
-            }
-            event.u = PcEventUnion { bbo };
-            events.push(event);
-        }
-        "l2Book" => {
-            let mut event = base(1, asset, time);
-            let mut l2 = PcL2 {
-                n_bid: 0,
-                n_ask: 0,
-                _pad0: 0,
-                _pad1: 0,
-                bids: [PcLevel::default(); 24],
-                asks: [PcLevel::default(); 24],
-            };
-            if let Some(levels) = data.get("levels").and_then(Value::as_array) {
-                for (i, level) in levels
-                    .first()
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .take(24)
-                    .enumerate()
-                {
-                    l2.bids[i] = PcLevel {
-                        px: number(level, "px"),
-                        sz: number(level, "sz"),
-                        n: integer(level, "n").unwrap_or(0) as u32,
-                        _pad: 0,
-                    };
-                    l2.n_bid += 1;
-                }
-                for (i, level) in levels
-                    .get(1)
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .take(24)
-                    .enumerate()
-                {
-                    l2.asks[i] = PcLevel {
-                        px: number(level, "px"),
-                        sz: number(level, "sz"),
-                        n: integer(level, "n").unwrap_or(0) as u32,
-                        _pad: 0,
-                    };
-                    l2.n_ask += 1;
-                }
-            }
-            // The venue delivers both l2Book subscriptions -- default and `fast:true` -- on
-            // this one channel, and the payload carries nothing to distinguish them. Depth is
-            // the only in-band discriminator: `fast:true` is capped at FAST_L2_MAX_LEVELS per
-            // side while the default book returns up to 20. A genuinely thin instrument whose
-            // default book also fits under the cap gets classified as fast, which is benign --
-            // at that depth the two subscriptions are carrying the same content anyway, and it
-            // self-corrects the moment the book deepens.
-            const FAST_L2_MAX_LEVELS: u8 = 5;
-            if l2.n_bid <= FAST_L2_MAX_LEVELS && l2.n_ask <= FAST_L2_MAX_LEVELS {
-                event.flags |= PC_F_L2_FAST;
-            }
-            event.u = PcEventUnion { l2 };
-            events.push(event);
-        }
-        "trades" => {
-            if let Some(trades) = data.as_array() {
-                for trade in trades {
-                    let tid = integer(trade, "tid").unwrap_or(0);
-                    // Every `trades` subscribe replays the last 30 prints. Without this, a
-                    // reconnect re-emits them and the tape shows each trade twice
-                    // (03 §W2.0, §W8 #12).
-                    if !seen_trades.insert(tid) {
-                        continue;
+/// Drives one connection until it drops (true) or the engine goes away (false). Commands that
+/// arrive while disconnected simply wait in the channel and are applied on the next connect.
+async fn serve(
+    socket: &mut Socket,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    wanted: &mut Vec<Value>,
+    feed: &mut Feed,
+) -> bool {
+    let mut heartbeat = Heartbeat::new(6);
+    let mut ping = tokio::time::interval(Duration::from_secs(5));
+    let mut last_resync = Instant::now();
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                // A payload already live is skipped: the venue rejects a duplicate subscribe.
+                Some(Command::Subscribe(sub)) => {
+                    for payload in payloads(&sub) {
+                        if !wanted.contains(&payload) {
+                            send(socket, "subscribe", &payload).await;
+                            wanted.push(payload);
+                        }
                     }
-                    let trade_ms = integer(trade, "time").unwrap_or(time);
-                    // The coin is on each trade, not on the enclosing `data` array -- resolving
-                    // it from the array (as the shared `asset` above does) yields
-                    // PC_ASSET_NONE, which md::MarketStore::apply then drops on its bounds
-                    // check, silently emptying the tape and every trade-derived series.
-                    let trade_asset = asset_for(string(trade, "coin").unwrap_or(coin), registry);
-                    let mut event = base(3, trade_asset, trade_ms);
-                    event.u = PcEventUnion {
-                        trade: PcTrade {
-                            px: number(trade, "px"),
-                            sz: number(trade, "sz"),
-                            tid,
-                            time_ms: trade_ms,
-                            is_buy: matches!(string(trade, "side"), Some("B")) as u8,
-                        },
-                    };
-                    events.push(event);
+                }
+                Some(Command::Unsubscribe(sub)) => {
+                    for payload in payloads(&sub) {
+                        if let Some(at) = wanted.iter().position(|live| *live == payload) {
+                            wanted.remove(at);
+                            send(socket, "unsubscribe", &payload).await;
+                            if payload["type"] == "l2" {
+                                feed.books.remove(&sub.coin);
+                            }
+                        }
+                    }
+                }
+                None => return false,
+            },
+            _ = ping.tick() => {
+                if !heartbeat.ping(socket).await {
+                    return true;
                 }
             }
+            frame = socket.next() => match frame {
+                Some(Ok(Message::Text(text))) => {
+                    heartbeat.on_message();
+                    if let Some(coin) = feed.on_text(&text) {
+                        // The book drifted: drop the subscription and take a new snapshot.
+                        // Throttled so a persistent fault cannot turn into a request storm.
+                        let live = wanted.iter().find(|p| p["type"] == "l2" && p["c"] == coin.as_str());
+                        if let (Some(payload), true) = (live, last_resync.elapsed() > Duration::from_secs(2)) {
+                            last_resync = Instant::now();
+                            send(socket, "unsubscribe", payload).await;
+                            send(socket, "subscribe", payload).await;
+                        }
+                    }
+                }
+                Some(Ok(Message::Ping(payload))) => {
+                    let _ = socket.send(Message::Pong(payload)).await;
+                }
+                Some(Ok(Message::Pong(_))) => {
+                    if let Some(rtt_us) = heartbeat.on_pong() {
+                        feed.events.push(PcEvent::conn(PC_SOCK_MARKET, PC_CONN_CONNECTED, 0, rtt_us));
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return true,
+                _ => {}
+            }
         }
-        "activeAssetCtx" => {
-            // The payload is {"coin": "BTC", "ctx": {...}} -- every numeric lives one level
-            // down under `ctx` (03 §W2.12). Reading them off `data` directly parsed every
-            // field as 0, which blanked the entire instrument strip, not just the
-            // 10-decimal statistics fields.
-            let ctx = data.get("ctx").unwrap_or(&Value::Null);
-            let mut event = base(5, asset, time);
-            event.u = PcEventUnion {
-                asset_ctx: PcAssetCtx {
-                    mark: number(ctx, "markPx"),
-                    oracle: number(ctx, "oraclePx"),
-                    mid: number(ctx, "midPx"),
-                    prev_day: number(ctx, "prevDayPx"),
-                    day_ntl_vlm: stat_number(ctx, "dayNtlVlm"),
-                    open_interest: stat_number(ctx, "openInterest"),
-                    funding_1e8: stat_number(ctx, "funding"),
-                },
-            };
-            events.push(event);
-        }
-        "candle" => {
-            let open_ms = integer(data, "t").unwrap_or(0);
-            let close_ms = integer(data, "T").unwrap_or(open_ms);
-            let candle_time = if close_ms != 0 { close_ms } else { time };
-            let interval = string(data, "i")
-                .and_then(candle_interval_id)
-                .unwrap_or(PC_IV_1M);
-            let mut event = base(4, asset, candle_time);
-            event.u = PcEventUnion {
-                candle: PcCandle {
-                    open_ms,
-                    close_ms,
-                    o: number(data, "o"),
-                    h: number(data, "h"),
-                    l: number(data, "l"),
-                    c: number(data, "c"),
-                    v: number(data, "v"),
-                    n: integer(data, "n").unwrap_or(0) as u32,
-                    interval,
-                },
-            };
-            events.push(event);
-        }
-        _ => {}
     }
-}
-
-fn candle_interval_id(interval: &str) -> Option<u8> {
-    Some(match interval {
-        "1m" => PC_IV_1M,
-        "5m" => PC_IV_5M,
-        "15m" => PC_IV_15M,
-        "30m" => PC_IV_30M,
-        "1h" => PC_IV_1H,
-        "4h" => PC_IV_4H,
-        "1d" => PC_IV_1D,
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::info::{Meta, UniverseEntry};
-    use serde_json::json;
+    use crate::universe::test_registry;
 
-    fn registry_with(names: &[&str]) -> SharedRegistry {
-        let meta = Meta {
-            collateral_token: Default::default(),
-            margin_tables: Default::default(),
-            universe: names
-                .iter()
-                .map(|name| UniverseEntry {
-                    name: (*name).to_string(),
-                    sz_decimals: 5,
-                    max_leverage: 40,
-                    margin_table_id: None,
-                    only_isolated: None,
-                    is_delisted: None,
-                    margin_mode: None,
-                })
-                .collect(),
-        };
-        SharedRegistry::from_meta(&meta)
+    fn feed(names: &[&str]) -> Feed {
+        Feed {
+            events: EventQueue::new(256),
+            registry: test_registry(names),
+            seen_trades: TradeDedupe::default(),
+            books: HashMap::new(),
+        }
     }
 
-    // Regression guard for a bug that silently emptied the trade tape and every series derived
-    // from it (the sub-minute candles): `trades` is the only channel whose `data` is an array,
-    // so the coin is on each element rather than on the enclosing object. Resolving it from the
-    // array yields PC_ASSET_NONE, and md::MarketStore::apply drops those on its bounds check --
-    // no error anywhere, just a permanently empty tape.
+    fn levels(expected: &Value) -> Vec<(i64, i64)> {
+        let scaled = |v: &Value| crate::codec::decimal::scaled(v.as_str().unwrap());
+        expected.as_array().unwrap().iter().map(|l| (scaled(&l[0]), scaled(&l[1]))).collect()
+    }
+
+    /// A real capture: the venue's snapshot followed by twelve compressed diffs, checked
+    /// against the book an independent implementation derived from the same messages.
     #[test]
-    fn trades_resolve_their_asset_from_each_trade_not_the_array() {
-        let registry = registry_with(&["BTC", "ETH"]);
-        let events = EventQueue::new(64);
-        let mut seen = TradeDedupe::default();
+    fn l2_diffs_rebuild_the_book_the_venue_describes() {
+        let path = format!("{}/../tests/fixtures/ws/l2_btc.json", env!("CARGO_MANIFEST_DIR"));
+        let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut feed = feed(&["ETH", "BTC"]);
+        let messages = fixture["messages"].as_array().unwrap();
+        for message in messages {
+            assert_eq!(feed.on_text(&message.to_string()), None);
+        }
 
-        parse_event(
-            &events,
-            json!({"channel": "trades", "data": [
-                {"coin": "BTC", "side": "B", "px": "77405.0", "sz": "0.17068",
-                 "time": 1787375626227u64, "tid": 397768595768333u64},
-                {"coin": "ETH", "side": "A", "px": "2517.7", "sz": "1.5",
-                 "time": 1787375626228u64, "tid": 397768595768334u64}]}),
-            &registry,
-            &mut seen,
+        let mut last = None;
+        let mut emitted = 0;
+        while let Some(event) = feed.events.pop() {
+            assert_eq!((event.kind, event.asset), (PC_EV_L2_BOOK, 1));
+            emitted += 1;
+            last = Some(event);
+        }
+        assert_eq!(emitted, messages.len());
+        let last = last.unwrap();
+        let l2 = unsafe { last.u.l2 };
+        let side = |levels: &[PcLevel], n: u8| -> Vec<(i64, i64)> {
+            levels[..n as usize].iter().map(|l| (l.px, l.sz)).collect()
+        };
+        assert_eq!(last.exch_time_ms, fixture["expected_time"].as_u64().unwrap());
+        assert_eq!(side(&l2.bids, l2.n_bid), levels(&fixture["expected_bids"]));
+        assert_eq!(side(&l2.asks, l2.n_ask), levels(&fixture["expected_asks"]));
+    }
+
+    #[test]
+    fn a_diff_that_does_not_fit_asks_for_a_fresh_snapshot() {
+        let mut feed = feed(&["BTC"]);
+        let snapshot = json!({"channel": "l2", "data": {"s": {"coin": "BTC", "time": 10, "levels": [
+            [{"px": "100", "sz": "1", "n": 1}, {"px": "99", "sz": "2", "n": 1}],
+            [{"px": "101", "sz": "1", "n": 1}]]}}});
+        assert_eq!(feed.on_text(&snapshot.to_string()), None);
+
+        let diff = |t: u64, l: Value, r: Value| {
+            json!({"channel": "l2", "data": {"u": {"c": "BTC", "t": t, "l": l, "r": r}}}).to_string()
+        };
+        // Replace, insert and delete-by-index all in one diff.
+        let ok = diff(11, json!([[{"p": "100", "s": "3"}, {"p": "98", "s": "4"}], []]), json!([[1], []]));
+        assert_eq!(feed.on_text(&ok), None);
+        let bids: Vec<i64> = feed.books["BTC"].sides[0].iter().map(|l| l.px / 100_000_000).collect();
+        assert_eq!(bids, [100, 98]);
+        // An older diff is ignored; an out-of-range index or a crossed result forces a resync.
+        assert_eq!(feed.on_text(&diff(5, json!([[], []]), json!([[9], []]))), None);
+        assert_eq!(
+            feed.on_text(&diff(12, json!([[], []]), json!([[9], []]))),
+            Some("BTC".to_string())
         );
+        assert!(feed.books.is_empty());
+        assert_eq!(feed.on_text(&ok), None, "diffs are dropped until the next snapshot");
 
-        let first = events.pop().expect("BTC trade event");
-        let second = events.pop().expect("ETH trade event");
-        assert_eq!(first.asset, registry.index_of("BTC"));
-        assert_eq!(second.asset, registry.index_of("ETH"));
-        assert_ne!(first.asset, crate::universe::ASSET_NONE);
-        assert_ne!(second.asset, first.asset);
+        assert_eq!(feed.on_text(&snapshot.to_string()), None);
+        let crossing = diff(13, json!([[{"p": "102", "s": "1"}], []]), json!([[], []]));
+        assert_eq!(feed.on_text(&crossing), Some("BTC".to_string()));
+    }
+
+    #[test]
+    fn trades_take_their_asset_from_each_print_and_replays_are_dropped() {
+        let mut feed = feed(&["BTC", "ETH"]);
+        let message = json!({"channel": "trades", "data": [
+            {"coin": "BTC", "side": "B", "px": "77405.0", "sz": "0.17068", "time": 1787375626227u64, "tid": 1},
+            {"coin": "ETH", "side": "A", "px": "2517.7", "sz": "1.5", "time": 1787375626228u64, "tid": 2}]})
+        .to_string();
+        feed.on_text(&message);
+        feed.on_text(&message);
+        let assets: Vec<u32> = std::iter::from_fn(|| feed.events.pop()).map(|e| e.asset).collect();
+        assert_eq!(assets, [0, 1]);
+    }
+
+    #[test]
+    fn subscriptions_expand_to_exact_wire_payloads() {
+        let sub = Subscription {
+            coin: "BTC".into(),
+            mask: PC_STREAM_BBO | PC_STREAM_L2 | PC_STREAM_CANDLE,
+            interval: 7,
+            n_sig_figs: Some(4),
+            mantissa: None,
+        };
+        assert_eq!(
+            payloads(&sub),
+            [
+                json!({"type": "bbo", "coin": "BTC"}),
+                json!({"type": "l2", "c": "BTC", "s": 4, "m": null}),
+                json!({"type": "candle", "coin": "BTC", "interval": "30m"}),
+            ]
+        );
+        // Sub-minute chart intervals are folded locally and have no venue candle stream.
+        assert!(payloads(&Subscription { mask: PC_STREAM_CANDLE, interval: 1, ..sub }).is_empty());
     }
 }
