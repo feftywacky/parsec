@@ -28,18 +28,6 @@ const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
 
-#[derive(Clone, Copy, PartialEq, Default)]
-pub enum Style {
-    #[default]
-    Candles,
-    Hollow,
-    Bars,
-    Line,
-    Area,
-}
-
-const STYLES: [(Style, &str); 5] = [(Style::Candles, "candles"), (Style::Hollow, "hollow"), (Style::Bars, "bars"), (Style::Line, "line"), (Style::Area, "area")];
-
 #[derive(Clone, Copy, Default)]
 struct Measure {
     armed: bool,
@@ -96,7 +84,6 @@ struct State {
     log: bool,
     lo: f64,
     hi: f64,
-    style: Style,
     volume: bool,
     measure: Measure,
     framed: Option<(String, usize)>,
@@ -129,7 +116,6 @@ impl Default for Chart {
                 log: false,
                 lo: 0.,
                 hi: 1.,
-                style: Style::Candles,
                 volume: true,
                 measure: Measure::default(),
                 framed: None,
@@ -868,7 +854,6 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
     let (bull, bear): (Hsla, Hsla) = (BID.into(), ASK.into());
     let body_w = body_width(spacing);
     let half_w = body_w * 0.5;
-    let style = s.style;
     let volume = s.volume;
     window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
         for v in &pticks {
@@ -890,41 +875,16 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
                 }
             }
         }
-        if matches!(style, Style::Line | Style::Area) {
-            let points: Vec<(f32, f32)> = (i0..=i1).map(|i| (x_of(i as f64), y_of(to_f(candles[i].c)))).collect();
-            if style == Style::Area && points.len() >= 2 {
-                let mut area = points.clone();
-                area.push((points[points.len() - 1].0, y1));
-                area.push((points[0].0, y1));
-                polygon(window, &area, hsla(ACCENT, 0.13));
-            }
-            polyline(window, &points, 1.6, ACCENT.into());
-        } else {
-            for (i, k) in candles.iter().enumerate().take(i1 + 1).skip(i0) {
-                let up = k.c >= k.o;
-                let c = if up { bull } else { bear };
-                let cx_ = x_of(i as f64);
-                let wick = cx_.floor();
-                let (y_hi, y_lo) = (y_of(to_f(k.h)), y_of(to_f(k.l)));
-                let (y_o, y_c) = (y_of(to_f(k.o)).round(), y_of(to_f(k.c)).round());
-                let left = (cx_ - half_w).round();
-                let right = left + body_w;
-                rect(window, wick, y_hi, wick + 1., y_lo.max(y_hi + 1.), c);
-                if style == Style::Bars {
-                    rect(window, left, y_o, wick, y_o + 1., c);
-                    rect(window, wick + 1., y_c, right, y_c + 1., c);
-                    continue;
-                }
-                let (top, bottom) = (y_o.min(y_c), y_o.max(y_c));
-                if bottom - top < 1. {
-                    rect(window, left, top, right, top + 1., c);
-                } else if style == Style::Hollow && up {
-                    rect(window, left, top, right, bottom, BG.into());
-                    window.paint_quad(outline(Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom))), c, BorderStyle::Solid));
-                } else {
-                    rect(window, left, top, right, bottom, c);
-                }
-            }
+        for (i, k) in candles.iter().enumerate().take(i1 + 1).skip(i0) {
+            let c = if k.c >= k.o { bull } else { bear };
+            let cx_ = x_of(i as f64);
+            let wick = cx_.floor();
+            let (y_hi, y_lo) = (y_of(to_f(k.h)), y_of(to_f(k.l)));
+            let (y_o, y_c) = (y_of(to_f(k.o)).round(), y_of(to_f(k.c)).round());
+            let left = (cx_ - half_w).round();
+            rect(window, wick, y_hi, wick + 1., y_lo.max(y_hi + 1.), c);
+            let (top, bottom) = (y_o.min(y_c), y_o.max(y_c));
+            rect(window, left, top, left + body_w, bottom.max(top + 1.), c);
         }
     });
 
@@ -1055,10 +1015,7 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
     let li = hover_index.unwrap_or(n - 1);
     let k = candles[li];
     let tint: Hsla = if k.c >= k.o { bull } else { bear };
-    let interval_label = INTERVAL_LABELS[f.interval];
-    let ly = y0 + 7.;
-    draw(window, cx, &format!("{}  {interval_label}", f.coin), x0 + 10., ly, MUTED.into());
-    let ly2 = ly + LINE_H + 2.;
+    let ly2 = y0 + 36.;
     let values = [k.o, k.h, k.l, k.c].map(|v| num::px(v, f.szd));
     let widest = num::px(to_i(s.hi), f.szd);
     let mut value_w = width_of(window, &widest);
@@ -1105,16 +1062,81 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
     }
 }
 
+pub const MAX_PANES: usize = 4;
+
+pub struct Pane {
+    pub coin: Option<String>,
+    pub interval: usize,
+    pub chart: Chart,
+}
+
+impl Pane {
+    pub fn new(coin: Option<String>, interval: usize) -> Self {
+        Self { coin, interval, chart: Chart::default() }
+    }
+}
+
 impl Parsec {
-    fn chart_levels(&self, szd: u8) -> Vec<ChartLevel> {
+    pub fn pane_coin(&self, k: usize) -> String {
+        self.panes[k].coin.clone().unwrap_or_else(|| self.m.coin.clone())
+    }
+
+    pub fn sync_charts(&mut self) {
+        let charts: Vec<(String, usize)> =
+            (0..self.panes.len()).map(|k| (self.pane_coin(k), self.panes[k].interval)).filter(|(coin, _)| !coin.is_empty()).collect();
+        self.m.set_charts(&charts);
+    }
+
+    pub fn pick_pane_coin(&mut self, k: usize, coin: &str) {
+        if k == 0 {
+            self.m.select(coin);
+        } else if let Some(pane) = self.panes.get_mut(k) {
+            pane.coin = Some(coin.to_string());
+        }
+    }
+
+    fn active(&self) -> usize {
+        self.active_pane.min(self.panes.len() - 1)
+    }
+
+    fn active_chart(&self) -> std::cell::RefMut<'_, State> {
+        self.panes[self.active()].chart.s.borrow_mut()
+    }
+
+    fn add_pane(&mut self) {
+        if self.panes.len() >= MAX_PANES {
+            return;
+        }
+        let shown: Vec<String> = (0..self.panes.len()).map(|k| self.pane_coin(k)).collect();
+        let Some(coin) = self.m.universe.iter().find(|a| !a.is_delisted && !shown.contains(&a.name)).map(|a| a.name.clone()) else {
+            return;
+        };
+        let interval = self.panes[self.active()].interval;
+        self.panes.push(Pane::new(Some(coin), interval));
+        self.active_pane = self.panes.len() - 1;
+    }
+
+    fn close_pane(&mut self, k: usize) {
+        if k == 0 || k >= self.panes.len() {
+            return;
+        }
+        self.panes.remove(k);
+        if self.active_pane >= k {
+            self.active_pane -= 1;
+        }
+        if matches!(self.open, Some(Popup::PaneCoin(_))) {
+            self.open = None;
+        }
+    }
+
+    fn chart_levels(&self, coin: &str, szd: u8) -> Vec<ChartLevel> {
         let mut levels = Vec::new();
-        let coin = &self.m.coin;
         if let Some(p) = self.m.position(coin) {
             levels.push(ChartLevel { price: p.entry_px, label: format!("{} {}", if p.szi < 0 { "SHORT" } else { "LONG" }, num::qty(p.szi.abs(), szd)), color: TEXT, thickness: 1., rank: 2 });
             let (liq, estimate) = self.m.liquidation(p);
             levels.push(ChartLevel { price: liq, label: (if estimate { "LIQ EST" } else { "LIQ" }).into(), color: ASK, thickness: 2., rank: 3 });
         }
-        for o in self.m.open_orders.iter().filter(|o| o.coin == *coin) {
+        for o in self.m.open_orders.iter().filter(|o| o.coin == coin) {
             let (name, color) = match (o.is_trigger, o.is_tp(), o.is_buy()) {
                 (true, true, _) => ("TP", BID),
                 (true, false, _) => ("SL", WARN),
@@ -1129,11 +1151,12 @@ impl Parsec {
     }
 
     pub fn chart_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (style, log, volume, auto, armed) = {
-            let s = self.chart.s.borrow();
-            (s.style, s.log, s.volume, s.auto_price, s.measure.armed)
+        let active = self.active();
+        let interval = self.panes[active].interval;
+        let (log, volume, auto, armed) = {
+            let s = self.panes[active].chart.s.borrow();
+            (s.log, s.volume, s.auto_price, s.measure.armed)
         };
-        let interval = self.m.interval;
         let toggle = |id: &'static str, on: bool| {
             div()
                 .id(id)
@@ -1147,7 +1170,7 @@ impl Parsec {
                 .hover(|s| s.bg(RAISED).text_color(if on { ACCENT } else { TEXT }))
                 .child(id)
         };
-        let style_label = STYLES.iter().find(|(s, _)| *s == style).map_or("candles", |(_, l)| l);
+        let can_add = self.panes.len() < MAX_PANES && !self.m.universe.is_empty();
         let toolbar = div()
             .flex()
             .flex_none()
@@ -1169,68 +1192,159 @@ impl Parsec {
                     .text_color(if i == interval { ACCENT } else { MUTED })
                     .hover(|s| s.bg(RAISED))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.m.set_interval(i);
+                        let k = this.active();
+                        this.panes[k].interval = i;
                         cx.notify();
                     }))
                     .child(*label)
             }))
             .child(div().w(px(12.)))
-            .child(
-                div()
-                    .child(dropdown("chart-style", style_label, 96.).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::ChartStyle, w, cx))))
-                    .when(self.open == Some(Popup::ChartStyle), |d| {
-                        d.child(popup(div().on_mouse_down_out(Self::dismiss(cx)).children(STYLES.iter().map(|(st, label)| {
-                            let st = *st;
-                            menu_item(SharedString::from(format!("style-{label}")), *label, st == style).on_click(cx.listener(move |this, _, _, cx| {
-                                this.open = None;
-                                this.chart.s.borrow_mut().style = st;
-                                cx.notify();
-                            }))
-                        }))))
-                    }),
-            )
-            .child(div().w(px(6.)))
             .child(toggle("log", log).on_click(cx.listener(|this, _, _, cx| {
-                let mut s = this.chart.s.borrow_mut();
+                let mut s = this.active_chart();
                 s.log = !s.log;
                 cx.notify();
             })))
             .child(toggle("vol", volume).on_click(cx.listener(|this, _, _, cx| {
-                let mut s = this.chart.s.borrow_mut();
+                let mut s = this.active_chart();
                 s.volume = !s.volume;
                 cx.notify();
             })))
             .child(toggle("auto", auto).on_click(cx.listener(|this, _, _, cx| {
-                let mut s = this.chart.s.borrow_mut();
+                let mut s = this.active_chart();
                 s.auto_price = !s.auto_price;
                 cx.notify();
             })))
             .child(toggle("measure", armed).on_click(cx.listener(|this, _, _, cx| {
-                let mut s = this.chart.s.borrow_mut();
+                let mut s = this.active_chart();
                 s.measure.armed = !s.measure.armed;
                 cx.notify();
             })))
             .child(toggle("reset", false).on_click(cx.listener(|this, _, _, cx| {
-                this.chart.s.borrow_mut().reset();
+                this.active_chart().reset();
                 cx.notify();
-            })));
-
-        let body = self.chart_body(cx);
-        div().size_full().flex().flex_col().child(toolbar).child(div().flex_1().min_h_0().relative().child(body))
+            })))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("add-pane")
+                    .px_1p5()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(3.))
+                    .text_color(if can_add { MUTED } else { BORDER })
+                    .when(can_add, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(RAISED).text_color(TEXT)).on_click(cx.listener(|this, _, _, cx| {
+                            this.add_pane();
+                            cx.notify();
+                        }))
+                    })
+                    .tooltip(tip(if can_add { "Add a chart for another coin (up to 4)." } else { "Four charts at most." }))
+                    .child("+ chart"),
+            );
+        let grid = self.chart_grid(cx);
+        div().size_full().flex().flex_col().child(toolbar).child(div().flex_1().min_h_0().flex().flex_col().child(grid))
     }
 
-    fn chart_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let message = |text: String| div().p_3().child(txt(text, MUTED)).into_any_element();
-        let coin = self.m.coin.clone();
-        let interval = self.m.interval;
-        let Some(market) = self.m.market().filter(|_| !coin.is_empty()) else {
+    fn chart_grid(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let n = self.panes.len();
+        let mut cells: Vec<AnyElement> = (0..n).map(|k| self.pane_view(k, cx)).collect();
+        if n == 1 {
+            return cells.remove(0);
+        }
+        let second = cells.split_off(2);
+        let row = |cells: Vec<AnyElement>| div().flex().flex_1().min_h_0().gap(px(1.)).children(cells);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .bg(BORDER)
+            .child(row(cells))
+            .when(!second.is_empty(), |d| d.child(row(second)))
+            .into_any_element()
+    }
+
+    fn pane_view(&mut self, k: usize, cx: &mut Context<Self>) -> AnyElement {
+        let n = self.panes.len();
+        let coin = self.pane_coin(k);
+        let interval = self.panes[k].interval;
+        let body = self.chart_body(k, cx);
+        let picker = div()
+            .child(
+                dropdown(("pane-coin", k), if coin.is_empty() { "--".to_string() } else { coin }, 110.)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.active_pane = k;
+                        this.toggle(Popup::PaneCoin(k), window, cx);
+                    }))
+                    .tooltip(tip(if k == 0 { "The coin you trade: the book and ticket follow this chart." } else { "The coin for this chart only." })),
+            )
+            .when(self.open == Some(Popup::PaneCoin(k)), |d| d.child(self.coin_popup(Some(k), cx)));
+        let close = (k > 0).then(|| {
+            div()
+                .id(("pane-close", k))
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .occlude()
+                .cursor_pointer()
+                .text_color(MUTED)
+                .hover(|s| s.bg(RAISED).text_color(TEXT))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.close_pane(k);
+                    cx.notify();
+                }))
+                .tooltip(tip("Close this chart"))
+                .child("×")
+        });
+        let header = div()
+            .absolute()
+            .top(px(6.))
+            .left(px(8.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .occlude()
+            .child(picker)
+            .child(div().w(px(28.)).child(txt(INTERVAL_LABELS[interval], MUTED)))
+            .children(close);
+        div()
+            .id(("pane", k))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .relative()
+            .bg(BG)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.active_pane != k {
+                        this.active_pane = k;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(body)
+            .child(header)
+            .when(n > 1 && k == self.active(), |d| d.child(div().absolute().inset_0().border_1().border_color(hsla(ACCENT, 0.8))))
+            .into_any_element()
+    }
+
+    fn chart_body(&mut self, k: usize, cx: &mut Context<Self>) -> AnyElement {
+        let message = |text: String| div().pt(px(40.)).px_3().child(txt(text, MUTED)).into_any_element();
+        let coin = self.pane_coin(k);
+        let interval = self.panes[k].interval;
+        let Some(market) = self.m.markets.get(&coin).filter(|_| !coin.is_empty()) else {
             return message("waiting for market data...".into());
         };
         let candles = market.candles[interval].clone();
         let label = INTERVAL_LABELS[interval];
         let venue_interval = interval >= FIRST_VENUE;
+        let state = self.panes[k].chart.s.clone();
         let since = {
-            let mut s = self.chart.s.borrow_mut();
+            let mut s = state.borrow_mut();
             if s.loading.as_ref().is_none_or(|(c, i, _)| *c != coin || *i != interval) {
                 s.loading = Some((coin.clone(), interval, Instant::now()));
             }
@@ -1247,28 +1361,29 @@ impl Parsec {
             });
         }
         let szd = self.m.sz_decimals(&coin);
-        let frame = Frame { candles, coin, interval, interval_ms: INTERVALS[interval].1, szd, levels: self.chart_levels(szd) };
-        let (prepaint_state, paint_state) = (self.chart.s.clone(), self.chart.s.clone());
+        let levels = self.chart_levels(&coin, szd);
+        let frame = Frame { candles, coin, interval, interval_ms: INTERVALS[interval].1, szd, levels };
+        let paint_state = state.clone();
         div()
-            .id("chart-plot")
+            .id(("chart-plot", k))
             .size_full()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    if this.chart.on_down(e.position, e.click_count, e.modifiers.shift) {
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    if this.panes.get(k).is_some_and(|p| p.chart.on_down(e.position, e.click_count, e.modifiers.shift)) {
                         cx.notify();
                     }
                 }),
             )
-            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
-                if this.chart.on_wheel(e.position, e.delta, e.modifiers.shift) {
+            .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
+                if this.panes.get(k).is_some_and(|p| p.chart.on_wheel(e.position, e.delta, e.modifiers.shift)) {
                     cx.notify();
                 }
             }))
             .child(
                 canvas(
                     move |bounds, window, _| {
-                        let l = layout(bounds, &frame, &prepaint_state.borrow(), window);
+                        let l = layout(bounds, &frame, &state.borrow(), window);
                         (frame, l)
                     },
                     move |_, (frame, l), window, cx| paint(frame, l, &mut paint_state.borrow_mut(), window, cx),

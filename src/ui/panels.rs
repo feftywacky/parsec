@@ -173,7 +173,7 @@ impl Parsec {
         let coin = self.m.coin.clone();
         let picker = div()
             .child(dropdown("coin", coin.clone(), 150.).on_click(cx.listener(|this, _, window, cx| this.toggle(Popup::Coin, window, cx))))
-            .when(self.open == Some(Popup::Coin), |d| d.child(self.coin_popup(cx)));
+            .when(self.open == Some(Popup::Coin), |d| d.child(self.coin_popup(None, cx)));
         let Some(market) = self.m.market().filter(|m| m.ctx_clock.age_ms().is_some()) else {
             return strip.child(picker).child(txt("waiting for market data...", MUTED));
         };
@@ -216,16 +216,16 @@ impl Parsec {
             )
     }
 
-    fn coin_popup(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub fn coin_popup(&mut self, pane: Option<usize>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let filter = self.coin_search.read(cx).text().to_lowercase();
+        let selected = pane.map_or_else(|| self.m.coin.clone(), |k| self.pane_coin(k));
         let items: Vec<String> = self
             .m
             .universe
             .iter()
-            .filter(|a| (!a.is_delisted || a.name == self.m.coin) && a.name.to_lowercase().contains(&filter))
+            .filter(|a| (!a.is_delisted || a.name == selected) && a.name.to_lowercase().contains(&filter))
             .map(|a| a.name.clone())
             .collect();
-        let selected = self.m.coin.clone();
         popup(
             div()
                 .w(px(200.))
@@ -245,8 +245,10 @@ impl Parsec {
                                 menu_item(SharedString::from(format!("coin-{name}")), name.clone(), name == selected)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open = None;
-                                        let interval = this.m.interval;
-                                        this.m.select(&pick, interval);
+                                        match pane {
+                                            Some(k) => this.pick_pane_coin(k, &pick),
+                                            None => this.m.select(&pick),
+                                        }
                                         cx.notify();
                                     }))
                                     .into_any_element()

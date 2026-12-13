@@ -25,7 +25,7 @@ pub enum Popup {
     Coin,
     Step,
     BookUnit,
-    ChartStyle,
+    PaneCoin(usize),
     SizeUnit,
     TpUnit,
     SlUnit,
@@ -46,7 +46,8 @@ pub struct Parsec {
     pub open: Option<Popup>,
     coin_search: Entity<TextInput>,
     book_usd: bool,
-    pub chart: chart::Chart,
+    pub panes: Vec<chart::Pane>,
+    pub active_pane: usize,
     pub ticket: ticket::Ticket,
     pub panels: panels::PanelUi,
     pub dialogs: dialogs::Dialogs,
@@ -94,6 +95,7 @@ impl Parsec {
                     for event in batch {
                         this.apply(event, cx);
                     }
+                    this.sync_charts();
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -125,7 +127,8 @@ impl Parsec {
             open: None,
             coin_search,
             book_usd: false,
-            chart: chart::Chart::default(),
+            panes: vec![chart::Pane::new(None, crate::model::ONE_MINUTE)],
+            active_pane: 0,
             ticket: ticket::Ticket::new(cx),
             panels: panels::PanelUi::new(cx),
             dialogs: dialogs::Dialogs::new(cx),
@@ -172,7 +175,7 @@ impl Parsec {
             }
         }
         self.open = if self.open == Some(menu) { None } else { Some(menu) };
-        if self.open == Some(Popup::Coin) {
+        if matches!(self.open, Some(Popup::Coin | Popup::PaneCoin(_))) {
             self.coin_search.update(cx, |input, cx| input.clear(cx));
             window.focus(&self.coin_search.focus_handle(cx), cx);
         }
@@ -263,6 +266,7 @@ impl Parsec {
 
 impl Render for Parsec {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_charts();
         let viewport = window.viewport_size();
         let (w, h) = (f32::from(viewport.width), f32::from(viewport.height));
         let ticket_w = (w * 0.20).clamp(320., 420.);
@@ -291,14 +295,20 @@ impl Render for Parsec {
                 this.panels.confirm_close = None;
                 this.panels.confirm_all = false;
                 this.panels.tpsl = None;
-                this.chart.cancel_measure();
+                for pane in &mut this.panes {
+                    pane.chart.cancel_measure();
+                }
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if this.drag.is_some() {
                     this.drag_to(e.position, cx);
                 }
-                if this.chart.on_move(e.position, e.modifiers.shift) {
+                let mut changed = false;
+                for pane in &mut this.panes {
+                    changed |= pane.chart.on_move(e.position, e.modifiers.shift);
+                }
+                if changed {
                     cx.notify();
                 }
             }))
@@ -306,7 +316,9 @@ impl Render for Parsec {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     this.end_drag();
-                    this.chart.on_up();
+                    for pane in &mut this.panes {
+                        pane.chart.on_up();
+                    }
                     cx.notify();
                 }),
             )

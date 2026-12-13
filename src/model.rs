@@ -3,7 +3,7 @@ use crate::venue::sign::Session;
 use crate::venue::wire::*;
 use crate::venue::{Event, Fetch, Venue, keystore, now_ms};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -113,18 +113,6 @@ impl Market {
         self.asks.clear();
         self.book_time = 0;
         self.book_clock = FeedClock::default();
-    }
-
-    fn reset(&mut self) {
-        self.reset_book();
-        self.bid = None;
-        self.ask = None;
-        self.bbo_time = 0;
-        self.bbo_clock = FeedClock::default();
-        self.ctx_clock = FeedClock::default();
-        for series in &mut self.candles[FIRST_VENUE..] {
-            series.clear();
-        }
     }
 }
 
@@ -421,8 +409,9 @@ pub struct Model {
     pub universe: Vec<AssetInfo>,
     index: HashMap<String, usize>,
     pub coin: String,
-    pub interval: usize,
-    subscribed: u16,
+    charts: Vec<(String, usize)>,
+    candle_subs: BTreeSet<(String, usize)>,
+    pub subs: Vec<Value>,
     pub aggregation: usize,
     pub markets: HashMap<String, Market>,
     pub session: Option<Arc<Session>>,
@@ -498,8 +487,9 @@ impl Model {
             universe: Vec::new(),
             index: HashMap::new(),
             coin: String::new(),
-            interval: ONE_MINUTE,
-            subscribed: 0,
+            charts: Vec::new(),
+            candle_subs: BTreeSet::new(),
+            subs: Vec::new(),
             aggregation: 0,
             markets: HashMap::new(),
             session: None,
@@ -587,7 +577,7 @@ impl Model {
                     .map(|a| a.name.clone());
                 self.universe = universe;
                 if let (Some(coin), true) = (initial, self.coin.is_empty()) {
-                    self.select(&coin, ONE_MINUTE);
+                    self.select(&coin);
                 }
             }
             Event::Book { coin, time, bids, asks } => {
@@ -760,17 +750,12 @@ impl Model {
                 }
             }
         } else if was_seen {
-            for i in FIRST_VENUE..INTERVALS.len() {
-                if self.subscribed & (1 << i) == 0 {
-                    continue;
-                }
-                if i == self.interval {
-                    self.fetch_candles(i);
-                } else {
-                    self.venue.unsubscribe(candle_payload(&self.coin, i));
-                    self.subscribed &= !(1 << i);
-                }
+            let shown: HashSet<&(String, usize)> = self.charts.iter().collect();
+            self.candle_subs.retain(|key| shown.contains(key));
+            for (coin, interval) in self.candle_subs.clone() {
+                self.fetch_candles(&coin, interval);
             }
+            self.sync_subs();
         }
     }
 
@@ -853,9 +838,9 @@ impl Model {
         }
     }
 
-    fn fetch_candles(&self, interval: usize) {
+    fn fetch_candles(&self, coin: &str, interval: usize) {
         let (name, width_ms) = INTERVALS[interval];
-        self.venue.fetch(Fetch::Candles { coin: self.coin.clone(), interval: name, width_ms });
+        self.venue.fetch(Fetch::Candles { coin: coin.to_string(), interval: name, width_ms });
     }
 
     fn streams(&self) -> [Value; 4] {
@@ -868,59 +853,88 @@ impl Model {
         ]
     }
 
-    pub fn select(&mut self, coin: &str, interval: usize) {
-        if self.asset(coin).is_none() {
+    pub fn select(&mut self, coin: &str) {
+        if coin == self.coin || self.asset(coin).is_none() {
             return;
         }
-        if coin != self.coin {
-            if !self.coin.is_empty() {
-                for payload in self.streams() {
-                    self.venue.unsubscribe(payload);
-                }
-                for i in FIRST_VENUE..INTERVALS.len() {
-                    if self.subscribed & (1 << i) != 0 {
-                        self.venue.unsubscribe(candle_payload(&self.coin, i));
-                    }
-                }
-                if let Some(market) = self.markets.get_mut(&self.coin) {
-                    market.reset();
-                }
-            }
-            self.coin = coin.to_string();
-            self.subscribed = 0;
-            self.asset_data = None;
-            for payload in self.streams() {
-                self.venue.subscribe(payload);
-            }
-            if self.account.is_some() {
-                self.fetch_asset_data();
-            }
+        self.coin = coin.to_string();
+        self.asset_data = None;
+        self.sync_subs();
+        if self.account.is_some() {
+            self.fetch_asset_data();
         }
-        self.set_interval(interval);
     }
 
-    pub fn set_interval(&mut self, interval: usize) {
-        self.interval = interval;
-        if interval < FIRST_VENUE || self.coin.is_empty() || self.subscribed & (1 << interval) != 0 {
+    pub fn set_charts(&mut self, charts: &[(String, usize)]) {
+        if self.charts == charts {
             return;
         }
-        self.subscribed |= 1 << interval;
-        self.venue.subscribe(candle_payload(&self.coin, interval));
-        self.fetch_candles(interval);
+        self.charts = charts.to_vec();
+        let shown: HashSet<&str> = charts.iter().map(|(coin, _)| coin.as_str()).collect();
+        self.candle_subs.retain(|(coin, _)| shown.contains(coin.as_str()));
+        let fresh: Vec<(String, usize)> =
+            charts.iter().filter(|(_, i)| *i >= FIRST_VENUE).filter(|key| self.candle_subs.insert((*key).clone())).cloned().collect();
+        self.sync_subs();
+        for (coin, interval) in fresh {
+            self.fetch_candles(&coin, interval);
+        }
     }
 
     pub fn set_aggregation(&mut self, aggregation: usize) {
-        if aggregation == self.aggregation {
-            return;
+        if aggregation != self.aggregation {
+            self.aggregation = aggregation;
+            self.sync_subs();
         }
-        if !self.coin.is_empty() {
-            self.venue.unsubscribe(l2_payload(&self.coin, self.aggregation));
-            if let Some(market) = self.markets.get_mut(&self.coin) {
-                market.reset_book();
+    }
+
+    fn wanted_subs(&self) -> Vec<Value> {
+        let mut wanted: Vec<Value> = if self.coin.is_empty() { Vec::new() } else { self.streams().into() };
+        let candles = self.candle_subs.iter().map(|(coin, i)| candle_payload(coin, *i));
+        let trades = self.charts.iter().filter(|(_, i)| *i < FIRST_VENUE).map(|(coin, _)| json!({"type": "trades", "coin": coin}));
+        for payload in candles.chain(trades) {
+            if !wanted.contains(&payload) {
+                wanted.push(payload);
             }
-            self.venue.subscribe(l2_payload(&self.coin, aggregation));
         }
-        self.aggregation = aggregation;
+        wanted
+    }
+
+    fn sync_subs(&mut self) {
+        let wanted = self.wanted_subs();
+        let (kept, gone): (Vec<Value>, Vec<Value>) = std::mem::take(&mut self.subs).into_iter().partition(|p| wanted.contains(p));
+        for payload in gone {
+            self.venue.unsubscribe(payload.clone());
+            self.drop_data(&payload);
+        }
+        for payload in &wanted {
+            if !kept.contains(payload) {
+                self.venue.subscribe(payload.clone());
+            }
+        }
+        self.subs = wanted;
+    }
+
+    fn drop_data(&mut self, payload: &Value) {
+        let coin = payload["coin"].as_str().or_else(|| payload["c"].as_str()).unwrap_or_default();
+        let Some(market) = self.markets.get_mut(coin) else { return };
+        match payload["type"].as_str().unwrap_or_default() {
+            "l2" => market.reset_book(),
+            "bbo" => {
+                (market.bid, market.ask, market.bbo_time) = (None, None, 0);
+                market.bbo_clock = FeedClock::default();
+            }
+            "activeAssetCtx" => market.ctx_clock = FeedClock::default(),
+            "trades" => {
+                market.trades.clear();
+                market.candles[..FIRST_VENUE].iter_mut().for_each(Vec::clear);
+            }
+            "candle" => {
+                if let Some(i) = INTERVALS.iter().position(|(name, _)| payload["interval"] == *name) {
+                    market.candles[i].clear();
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn position(&self, coin: &str) -> Option<&Position> {
