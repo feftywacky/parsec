@@ -2,23 +2,21 @@
 
 **A fast lightweight trading client for Hyperliquid perpetuals.**
 
-One small binary. No browser, no Electron, no web stack. Keys are kept on your machine.
+One small native binary. No browser, no Electron, no web stack. Keys are kept on your machine.
 
 ![Parsec main window](assets/parsec.png)
 
 ## Getting started
 
-You need a C++20 compiler and a stable Rust toolchain.
+You need macOS and a stable Rust toolchain.
 
 ```sh
-cmake -S . -B build
-cmake --build build
-./build/parsec             # mainnet
-./build/parsec --testnet   # testnet
+cargo run --release                # mainnet
+cargo run --release -- --testnet   # testnet
 ```
 
 `--keystore=PATH` uses a keystore other than the default one in `~/.parsec`, and
-`PARSEC_FONT=/path/to/font.ttf` replaces the interface font.
+`PARSEC_FONT="Family Name"` replaces the interface font.
 
 ### Connecting your account
 
@@ -34,14 +32,16 @@ or passed on the command line.
 
 ## How it is built
 
-| Part | Language | Job |
-|---|---|---|
-| Trading core | C++20 | market data, order rounding and fill estimates, portfolio math |
-| Network edge | Rust | WebSocket and REST, message decoding, order signing |
-| Interface | Dear ImGui | charts, book, ticket, positions |
+Parsec is one Rust crate with a [GPUI](https://www.gpui.rs) interface.
 
-The Rust side talks to the C++ side through a small C interface and lock free queues, so the
-screen never waits on the network.
+| Module | Job |
+|---|---|
+| `venue` | WebSocket and REST, message decoding, order signing, the encrypted keystore |
+| `model` | market data, positions and orders, margin, liquidation and fill estimates |
+| `ui` | chart, book, ticket, positions and account dialogs |
+
+The network runs on its own small runtime and hands events to the interface, so the screen
+never waits on the network.
 
 Signing is checked against Hyperliquid's official test vectors.
 
@@ -51,8 +51,7 @@ website or third party server sits between you and your orders.
 ## Tests
 
 ```sh
-cd rust && cargo test
-ctest --test-dir build
+cargo test
 ```
 
 ## Scope

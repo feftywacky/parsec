@@ -1,0 +1,392 @@
+//! UI threading model: everything here runs on GPUI's main thread. Venue events arrive on a
+//! channel drained by a foreground task into `Model`, and every view reads `Model` directly.
+mod chart;
+mod dialogs;
+mod input;
+mod panels;
+mod theme;
+mod ticket;
+
+use crate::model::Model;
+use crate::venue::{Event, Venue};
+use gpui::*;
+use input::TextInput;
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use theme::*;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+actions!(parsec, [Quit, Escape]);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Popup {
+    Coin,
+    Step,
+    BookUnit,
+    ChartStyle,
+    SizeUnit,
+    TpUnit,
+    SlUnit,
+    LegUnit(bool),
+    LegSizeUnit(bool),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Drag {
+    Pct,
+    Leverage,
+}
+
+pub struct Parsec {
+    pub m: Model,
+    side_tab: usize,
+    bottom_tab: usize,
+    pub open: Option<Popup>,
+    coin_search: Entity<TextInput>,
+    book_usd: bool,
+    pub chart: chart::Chart,
+    pub ticket: ticket::Ticket,
+    pub panels: panels::PanelUi,
+    pub dialogs: dialogs::Dialogs,
+    pub drag: Option<Drag>,
+    pct_bounds: Rc<Cell<Bounds<Pixels>>>,
+    leverage_bounds: Rc<Cell<Bounds<Pixels>>>,
+    root_focus: FocusHandle,
+    just_closed: Option<(Popup, Instant)>,
+}
+
+pub fn run(mainnet: bool, keystore: PathBuf) {
+    gpui_platform::application().run(move |cx: &mut App| {
+        input::bind_keys(cx);
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("escape", Escape, None)]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.set_menus([Menu::new("Parsec").items([MenuItem::action("Quit Parsec", Quit)])]);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        set_dock_icon();
+        let (venue, events) = Venue::start(mainnet);
+        let bounds = cx.primary_display().map(|d| d.visible_bounds()).unwrap_or_else(|| Bounds::centered(None, size(px(1440.), px(900.)), cx));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("Parsec".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        cx.open_window(options, |window, cx| cx.new(|cx| Parsec::new(venue, events, keystore, window, cx))).detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}
+
+impl Parsec {
+    fn new(venue: Venue, mut events: UnboundedReceiver<Event>, keystore: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            while let Some(first) = events.recv().await {
+                let mut batch = vec![first];
+                while let Ok(event) = events.try_recv() {
+                    batch.push(event);
+                }
+                let applied = this.update(cx, |this, cx| {
+                    for event in batch {
+                        this.apply(event, cx);
+                    }
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                if this.update(cx, |this, cx| {
+                    this.m.tick();
+                    cx.notify();
+                })
+                .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let coin_search = cx.new(|cx| TextInput::new(cx, "Search...", false));
+        cx.subscribe(&coin_search, |_, _, _: &input::InputEvent, cx| cx.notify()).detach();
+        let mut parsec = Self {
+            m: Model::new(venue, keystore),
+            side_tab: 0,
+            bottom_tab: 0,
+            open: None,
+            coin_search,
+            book_usd: false,
+            chart: chart::Chart::default(),
+            ticket: ticket::Ticket::new(cx),
+            panels: panels::PanelUi::new(cx),
+            dialogs: dialogs::Dialogs::new(cx),
+            drag: None,
+            pct_bounds: Rc::default(),
+            leverage_bounds: Rc::default(),
+            root_focus: cx.focus_handle(),
+            just_closed: None,
+        };
+        parsec.m.tick();
+        parsec.focus_dialog(window, cx);
+        parsec
+    }
+
+    pub fn focus_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = self.dialogs.first_field(&self.m, cx).unwrap_or_else(|| self.root_focus.clone());
+        window.focus(&field, cx);
+    }
+
+    pub fn dismiss(cx: &mut Context<Self>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            if let Some(menu) = this.open.take() {
+                this.just_closed = Some((menu, Instant::now()));
+            }
+            cx.notify();
+        })
+    }
+
+    fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
+        let before = self.m.notices_pushed;
+        self.m.apply(event);
+        if self.m.notices_pushed > before {
+            if let Some(notice) = self.m.notices.back().filter(|n| n.level >= 1) {
+                self.ticket.note = Some((notice.text.clone(), true, crate::venue::now_ms()));
+            }
+        }
+        self.dialogs.after_event(&self.m, cx);
+    }
+
+    pub fn toggle(&mut self, menu: Popup, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((closed, at)) = self.just_closed.take() {
+            if closed == menu && at.elapsed() < Duration::from_millis(400) {
+                return;
+            }
+        }
+        self.open = if self.open == Some(menu) { None } else { Some(menu) };
+        if self.open == Some(Popup::Coin) {
+            self.coin_search.update(cx, |input, cx| input.clear(cx));
+            window.focus(&self.coin_search.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag else { return };
+        let bounds = if drag == Drag::Pct { self.pct_bounds.get() } else { self.leverage_bounds.get() };
+        if bounds.size.width <= px(0.) {
+            return;
+        }
+        let fraction = ((position.x - bounds.left()) / bounds.size.width).clamp(0., 1.);
+        match drag {
+            Drag::Pct => self.ticket.set_pct((fraction * 100.).round() as i64, &self.m, cx),
+            Drag::Leverage => self.ticket.set_leverage(fraction, &self.m),
+        }
+        cx.notify();
+    }
+
+    fn end_drag(&mut self) {
+        if self.drag.take() == Some(Drag::Leverage) {
+            self.ticket.push_margin_setting(&self.m);
+        }
+    }
+
+    fn menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let quotes = self.m.market().is_some_and(|m| m.bid.is_some() || m.ask.is_some());
+        let account = self.m.account.is_some();
+        let conn = |label: &'static str, i: usize, healthy: bool, tooltip: &'static str| {
+            let c = self.m.conn[i];
+            let (dot_color, tint, text) = if !c.seen {
+                (MUTED, MUTED, "--".to_string())
+            } else if !c.up {
+                let color = if c.reconnects > 0 { WARN } else { ASK };
+                (color, color, if c.reconnects > 0 { "retry".into() } else { "down".into() })
+            } else if c.rtt_us == 0 {
+                (if healthy { BID } else { WARN }, MUTED, "--".into())
+            } else {
+                (if healthy { BID } else { WARN }, if c.rtt_us > 250_000 { WARN } else { TEXT }, format!("{} ms", (c.rtt_us + 500) / 1000))
+            };
+            div()
+                .id(label)
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(dot(dot_color))
+                .child(txt(label, MUTED))
+                .child(slot(text, tint, 56., true))
+                .tooltip(tip(tooltip))
+        };
+        let auth = self.m.auth();
+        let account_label = match auth {
+            crate::model::Auth::NoKeystore => Some("Connect account"),
+            crate::model::Auth::Locked | crate::model::Auth::Failed(_) => Some("Unlock account"),
+            crate::model::Auth::Expired => Some("Agent expired"),
+            _ => None,
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(28.))
+            .px_3()
+            .gap(px(20.))
+            .bg(SUNKEN)
+            .border_b_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .flex()
+                    .gap_1p5()
+                    .child(txt("Hyperliquid", MUTED))
+                    .child(txt(if self.m.mainnet { "Mainnet" } else { "Testnet" }, if self.m.mainnet { TEXT } else { WARN })),
+            )
+            .child(conn("Market", 0, quotes, "The market data connection and its ping round trip. A quote is about half\nthat old when it arrives. Amber: connected, but no quotes yet."))
+            .child(conn("Account", 1, account, "The account connection and its ping round trip. An order costs the whole\nround trip before its acknowledgement is back. Amber: connected, but the\naccount has not loaded yet."))
+            .child(div().flex_1())
+            .children(account_label.map(|label| {
+                small_button("account-button", label).on_click(cx.listener(|this, _, window, cx| {
+                    this.dialogs.reopen();
+                    this.focus_dialog(window, cx);
+                    cx.notify();
+                }))
+            }))
+    }
+}
+
+impl Render for Parsec {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let (w, h) = (f32::from(viewport.width), f32::from(viewport.height));
+        let ticket_w = (w * 0.20).clamp(320., 420.);
+        let book_w = (w * 0.21).clamp(320., 440.);
+        let bottom_h = (h * 0.24).clamp(200., 320.);
+        let menu_bar = self.menu_bar(cx);
+        let strip = self.instrument_strip(window, cx);
+        let chart = self.chart_panel(window, cx);
+        let side = self.side_panel(cx);
+        let ticket = self.ticket_panel(window, cx);
+        let bottom = self.bottom_panel(window, cx);
+        let modal = self.modal(window, cx);
+        div()
+            .id("root")
+            .track_focus(&self.root_focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(BG)
+            .text_color(TEXT)
+            .font_family(ui_font().family)
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(14.))
+            .on_action(cx.listener(|this, _: &Escape, _, cx| {
+                this.open = None;
+                this.panels.confirm_close = None;
+                this.panels.confirm_all = false;
+                this.panels.tpsl = None;
+                this.chart.cancel_measure();
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if this.drag.is_some() {
+                    this.drag_to(e.position, cx);
+                }
+                if this.chart.on_move(e.position, e.modifiers.shift) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.end_drag();
+                    this.chart.on_up();
+                    cx.notify();
+                }),
+            )
+            .child(menu_bar)
+            .child(strip)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(panel().flex_1().min_w_0().child(chart))
+                    .child(panel().w(px(book_w)).flex_none().child(side))
+                    .child(panel().w(px(ticket_w)).flex_none().child(ticket)),
+            )
+            .child(panel().h(px(bottom_h)).flex_none().child(bottom))
+            .children(modal)
+    }
+}
+
+impl Parsec {
+    fn side_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let body = if self.side_tab == 0 { self.book(cx).into_any_element() } else { self.trades(cx).into_any_element() };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(tabs(&["Order Book", "Trades"], self.side_tab, |i| {
+                cx.listener(move |this, _, _, cx| {
+                    this.side_tab = i;
+                    cx.notify();
+                })
+            }))
+            .child(div().flex_1().min_h_0().p_2().child(body))
+    }
+
+    fn bottom_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let labels = ["Positions", "Open Orders", "Balances", "Trade History", "Funding History", "Order History", "Status"];
+        let body = match self.bottom_tab {
+            0 => self.positions_tab(window, cx).into_any_element(),
+            1 => self.open_orders(cx).into_any_element(),
+            2 => self.balances().into_any_element(),
+            3 => self.fills_tab(cx).into_any_element(),
+            4 => self.funding_tab(cx).into_any_element(),
+            5 => self.history_tab(cx).into_any_element(),
+            _ => self.status_tab().into_any_element(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(tabs(&labels, self.bottom_tab, |i| {
+                cx.listener(move |this, _, _, cx| {
+                    this.bottom_tab = i;
+                    cx.notify();
+                })
+            }))
+            .child(div().flex_1().min_h_0().p_2().child(body))
+    }
+}
+
+fn set_dock_icon() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use std::ffi::{c_char, c_void};
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        let png = include_bytes!("../../assets/icon.png");
+        type DataFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, usize) -> *mut c_void;
+        type ObjFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        type ArgFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+        let send = objc_msgSend as unsafe extern "C" fn();
+        let (data_fn, obj_fn, arg_fn): (DataFn, ObjFn, ArgFn) = (std::mem::transmute(send), std::mem::transmute(send), std::mem::transmute(send));
+        let data = data_fn(objc_getClass(c"NSData".as_ptr()), sel_registerName(c"dataWithBytes:length:".as_ptr()), png.as_ptr().cast(), png.len());
+        let image = arg_fn(obj_fn(objc_getClass(c"NSImage".as_ptr()), sel_registerName(c"alloc".as_ptr())), sel_registerName(c"initWithData:".as_ptr()), data);
+        if !image.is_null() {
+            let app = obj_fn(objc_getClass(c"NSApplication".as_ptr()), sel_registerName(c"sharedApplication".as_ptr()));
+            arg_fn(app, sel_registerName(c"setApplicationIconImage:".as_ptr()), image);
+        }
+    }
+}
