@@ -144,6 +144,19 @@ pub struct ApproveAgentAction {
     pub nonce: u64,
 }
 
+#[derive(Serialize)]
+pub struct WithdrawAction {
+    #[serde(rename = "type")]
+    pub typ: &'static str,
+    #[serde(rename = "hyperliquidChain")]
+    pub hyperliquid_chain: &'static str,
+    #[serde(rename = "signatureChainId")]
+    pub signature_chain_id: String,
+    pub destination: String,
+    pub amount: String,
+    pub time: u64,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetInfo {

@@ -1,7 +1,7 @@
 use crate::num::{SCALE, mul_div, notional};
 use crate::venue::sign::Session;
 use crate::venue::wire::*;
-use crate::venue::{Event, Fetch, Venue, keystore, now_ms};
+use crate::venue::{Event, Fetch, Progress, Venue, keystore, now_ms};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -419,6 +419,8 @@ pub struct Model {
     unlocking: bool,
     unlock_error: Option<String>,
     pub setup: Setup,
+    pub transfer: Option<Progress>,
+    pub arbitrum: Option<(i64, u128)>,
     pub account: Option<Clearinghouse>,
     account_time: u64,
     pub spot: Option<(i64, i64)>,
@@ -498,6 +500,8 @@ impl Model {
             unlocking: false,
             unlock_error: None,
             setup: Setup::Idle,
+            transfer: None,
+            arbitrum: None,
             account: None,
             account_time: 0,
             spot: None,
@@ -732,6 +736,8 @@ impl Model {
             }
             Event::Setup(progress) => self.setup = Setup::Working(progress),
             Event::SetupFailed(reason) => self.setup = Setup::Failed(reason),
+            Event::Transfer(progress) => self.transfer = Some(progress),
+            Event::Arbitrum { usdc, wei } => self.arbitrum = Some((usdc, wei)),
         }
     }
 
@@ -1062,6 +1068,26 @@ impl Model {
     pub fn connect(&mut self, master_key: Zeroizing<String>, passphrase: Zeroizing<String>) {
         self.setup = Setup::Working("Generating agent wallet...".into());
         self.venue.connect(self.keystore.clone(), master_key, passphrase);
+    }
+
+    pub fn fetch_arbitrum(&self) {
+        if let Some(session) = &self.session {
+            self.venue.arbitrum_balances(session.master());
+        }
+    }
+
+    pub fn withdraw(&mut self, key: Zeroizing<String>, amount: i64) {
+        if let Some(session) = self.session.clone() {
+            self.transfer = Some(Progress::Working("Signing the withdrawal...".into()));
+            self.venue.withdraw(session, key, amount);
+        }
+    }
+
+    pub fn deposit(&mut self, key: Zeroizing<String>, amount: i64) {
+        if let Some(session) = self.session.clone() {
+            self.transfer = Some(Progress::Working("Checking your Arbitrum wallet...".into()));
+            self.venue.deposit(session, key, amount);
+        }
     }
 
     pub fn reset(&mut self) -> Result<(), String> {

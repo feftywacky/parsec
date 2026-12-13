@@ -7,6 +7,7 @@ mod layout;
 mod panels;
 mod theme;
 mod ticket;
+mod transfer;
 
 use crate::model::{INTERVALS, Model, ONE_MINUTE};
 use crate::venue::{Event, Venue};
@@ -66,6 +67,7 @@ pub struct Parsec {
     pub ticket: ticket::Ticket,
     pub panels: panels::PanelUi,
     pub dialogs: dialogs::Dialogs,
+    pub transfer: transfer::TransferUi,
     pub drag: Option<Drag>,
     pub sizes: layout::Sizes,
     pub grid_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -177,6 +179,7 @@ impl Parsec {
             ticket: ticket::Ticket::new(cx),
             panels: panels::PanelUi::new(cx),
             dialogs: dialogs::Dialogs::new(cx),
+            transfer: transfer::TransferUi::new(cx),
             drag: None,
             sizes: saved.sizes,
             grid_bounds: Rc::default(),
@@ -412,6 +415,9 @@ impl Parsec {
             .child(conn("Market", 0, quotes, "The market data connection and its ping round trip. A quote is about half\nthat old when it arrives. Amber: connected, but no quotes yet."))
             .child(conn("Account", 1, account, "The account connection and its ping round trip. An order costs the whole\nround trip before its acknowledgement is back. Amber: connected, but the\naccount has not loaded yet."))
             .child(div().flex_1())
+            .when(self.m.session.is_some(), |d| {
+                d.child(small_button("transfer-button", "Deposit / Withdraw").on_click(cx.listener(|this, _, window, cx| this.open_transfer(window, cx))))
+            })
             .children(account_label.map(|label| {
                 small_button("account-button", label).on_click(cx.listener(|this, _, window, cx| {
                     this.dialogs.reopen();
@@ -447,7 +453,10 @@ impl Render for Parsec {
             .font_family(ui_font().family)
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(14.))
-            .on_action(cx.listener(|this, _: &Escape, _, cx| {
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.transfer.open {
+                    this.close_transfer(window, cx);
+                }
                 this.open = None;
                 this.panels.confirm_close = None;
                 this.panels.confirm_all = false;

@@ -95,10 +95,20 @@ impl TextInput {
         old.zeroize();
     }
 
+    fn snap(&self, offset: usize) -> usize {
+        let mut offset = offset.min(self.text.len());
+        while !self.text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    }
+
     fn edit(&mut self, range: Range<usize>, insert: &str, cx: &mut Context<Self>) {
         if self.disabled {
             return;
         }
+        let end = self.snap(range.end);
+        let range = self.snap(range.start.min(end))..end;
         let mut next = String::with_capacity(self.text.len() + insert.len());
         next.push_str(&self.text[..range.start]);
         next.push_str(insert);
@@ -120,6 +130,7 @@ impl TextInput {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = self.snap(offset);
         self.selection = offset..offset;
         cx.notify();
     }
@@ -277,8 +288,11 @@ impl EntityInputHandler for TextInput {
     fn character_index_for_point(&mut self, point: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         let (line, bounds) = self.layout.as_ref()?;
         let local = bounds.localize(&point)?;
+        if self.text.is_empty() {
+            return Some(0);
+        }
         let index = line.closest_index_for_x(local.x);
-        Some(self.offset_to_utf16(if self.secret { self.utf16_to_offset(index / '•'.len_utf8()) } else { index }))
+        Some(self.offset_to_utf16(self.snap(if self.secret { self.utf16_to_offset(index / '•'.len_utf8()) } else { index })))
     }
 }
 
@@ -308,7 +322,7 @@ impl Render for TextInput {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
                     let offset = match &this.layout {
-                        Some((line, bounds)) if !this.secret => line.closest_index_for_x(event.position.x - bounds.left()),
+                        Some((line, bounds)) if !this.secret && !this.text.is_empty() => line.closest_index_for_x(event.position.x - bounds.left()),
                         _ => this.text.len(),
                     };
                     this.move_to(offset, cx);
