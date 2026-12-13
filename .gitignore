@@ -1,14 +1,12 @@
-/build/
 target/
-*.o
-*.a
+/build/
+Testing/
 .vscode/
 .idea/
 .DS_Store
 .parsec/
 keystore*
-!rust/src/signer/keystore.rs
+!src/venue/keystore.rs
 *.key
 /docs/
 /prototypes/
-Testing/

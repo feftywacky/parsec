@@ -1,0 +1,265 @@
+//! Signing vectors come from the official hyperliquid-python-sdk, or from an independent msgpack +
+//! keccak implementation that reproduces it. No key here is a real wallet.
+use crate::model::Model;
+use crate::num::{self, SCALE};
+use crate::venue::keystore::{self, Keystore, WRONG_PASSPHRASE};
+use crate::venue::sign::{action_hash, approve_agent_digest, parse_address, sign_digest, sign_l1};
+use crate::venue::wire::{self, Cancel, CancelAction, LeverageAction, Level, Order, OrderAction, OrderWire, Status};
+use crate::venue::ws::Feed;
+use crate::venue::{Event, Venue};
+use k256::ecdsa::SigningKey;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+const ORDER_HASH: &str = "b8ed9e5a4ea7b2aebdb09fd794221c2599487f6dc8d3bf8f38656ab295f36120";
+const ORDER_NONCE: u64 = 1690393044548;
+const NONCE: u64 = 1716531066415;
+
+fn test_key() -> SigningKey {
+    SigningKey::from_slice(&hex::decode("e908f86dbb4d55ac876378565aafeabc187f6690f046459397b17d9b9a19688e").unwrap()).unwrap()
+}
+
+fn orders(orders: Vec<OrderWire>, grouping: &'static str) -> OrderAction {
+    OrderAction { typ: "order", orders, grouping }
+}
+
+fn hash<T: Serialize>(action: &T, nonce: u64) -> String {
+    hex::encode(action_hash(action, nonce))
+}
+
+fn reference_order() -> OrderWire {
+    OrderWire::limit(1, true, 1_800 * SCALE, 2_000_000, false, "Gtc")
+}
+
+#[test]
+fn order_hash_and_signatures_match_the_sdk() {
+    let connection_id = action_hash(&orders(vec![reference_order()], "na"), ORDER_NONCE);
+    assert_eq!(hex::encode(connection_id), ORDER_HASH);
+    assert_eq!(
+        hex::encode(sign_l1(&test_key(), &connection_id, true)),
+        "380b70e9e76181609c7d9f2ece74cf7717a0254f9d751137ffaedff685e81cc727c1e43069db58d728e996b91112aff57a24f3d9221635adc053f20aa4283ad81b"
+    );
+
+    let connection_id: [u8; 32] = hex::decode("de6c4037798a4434ca03cd05f00e3b803126221375cd1e7eaaaf041768be06eb").unwrap().try_into().unwrap();
+    assert_eq!(
+        hex::encode(sign_l1(&test_key(), &connection_id, true)),
+        "fa8a41f6a3fa728206df80801a83bcbfbab08649cd34d9c0bfba7c7b2f99340f53a00226604567b98a1492803190d65a201d6805e5831b7044f17fd530aec7841c"
+    );
+    assert_eq!(
+        hex::encode(sign_l1(&test_key(), &connection_id, false)),
+        "1713c0fc661b792a50e8ffdd59b637b1ed172d9a3aa4d801d9d88646710fb74b33959f4d075a7ccbec9f2374a6da21ffa4448d58d0413a0d335775f680a881431c"
+    );
+}
+
+#[test]
+fn cancel_leverage_trigger_bracket_and_post_only_hashes_match() {
+    let cancel = CancelAction { typ: "cancel", cancels: vec![Cancel { a: 0, o: 77738308 }] };
+    assert_eq!(hash(&cancel, NONCE), "58fefefde91b408ec5b5fb9ac5ea146a8973ff0cfabc11c1716fe0e2b92a4840");
+    let leverage = LeverageAction { typ: "updateLeverage", asset: 0, is_cross: true, leverage: 5 };
+    assert_eq!(hash(&leverage, NONCE), "855ba6119883575b6c91e286f50c3f77eda06ddb62d3ab6b04a6b982d222d100");
+
+    let take_profit = OrderWire::trigger(1, false, 3_500 * SCALE, 3_500 * SCALE, 2_000_000, true, true);
+    assert_eq!(hash(&orders(vec![take_profit], "normalTpsl"), NONCE), "309b5f54681d10f64cde979647f49e0f4147551e3c6be379b1bd28019b88a98f");
+
+    let entry = OrderWire::limit(4, false, 60_000 * SCALE, 1_500_000, false, "Ioc");
+    let mut stop = OrderWire::trigger(4, true, 6_125_050_000_000, 61_300 * SCALE, 1_500_000, false, false);
+    stop.c = Some(format!("0x{}", "ab".repeat(16)));
+    assert_eq!(hash(&orders(vec![entry, stop], "positionTpsl"), NONCE), "6d85812a77de794e3d487d521ec13cd0eff443a3a691f499059acd57d96622d3");
+
+    let post_only = OrderWire::limit(1, true, 190_050_000_000, 2_000_000, false, "Alo");
+    assert_eq!(hash(&orders(vec![post_only], "na"), ORDER_NONCE), "5b69d0e8c2b4104d4a4020b371d3bcd7066fc908052d8566bdc57e4bec5548d0");
+}
+
+#[test]
+fn a_trailing_zero_in_a_price_changes_the_hash() {
+    assert_eq!(num::wire(190_050_000_000), "1900.5");
+    let with_price = |p: &str| {
+        let mut order = OrderWire::limit(1, true, 0, 2_000_000, false, "Alo");
+        order.p = p.to_string();
+        hash(&orders(vec![order], "na"), ORDER_NONCE)
+    };
+    assert_eq!(with_price("1900.5"), "5b69d0e8c2b4104d4a4020b371d3bcd7066fc908052d8566bdc57e4bec5548d0");
+    assert_ne!(with_price("1900.50"), with_price("1900.5"));
+}
+
+#[test]
+fn approve_agent_digest_and_signature_match_the_sdk() {
+    let agent = parse_address("0x1234567890123456789012345678901234567890").unwrap();
+    let digest = approve_agent_digest(0x66eee, "Mainnet", &agent, "parsec-test valid_until 1750000000000", NONCE);
+    assert_eq!(hex::encode(digest), "f793aafec4aad2293f25d10bd7d6abffc870191c4f1085fd27dcad252dddbf27");
+    assert_eq!(
+        hex::encode(sign_digest(&test_key(), &digest)),
+        "80328cf90dc0ab62bc5d2d587df842d91dc3e6f09d7f4de623626eceb3389ea81e50e76e11c452d1b8fcd442929e7b77c490621f0a3ac7f540ada8b4b819cd5e1c"
+    );
+}
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("parsec-test-{name}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn keystore_round_trips_and_refuses_a_wrong_passphrase_or_tampered_header() {
+    let dir = scratch_dir("keystore");
+    let path = dir.join("keystore-testnet.json");
+    let key = [7u8; 32];
+    let master = "0x1234567890123456789012345678901234567890".to_string();
+    let sealed = Keystore::seal("testnet", master.clone(), "0xabc".into(), "parsec-x".into(), u64::MAX / 2, 1, &key, "correct horse").unwrap();
+    sealed.write(&path).unwrap();
+    assert!(sealed.write(&path).is_err(), "never written over an existing keystore");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let read = Keystore::read(&path).unwrap();
+    assert_eq!(read.open("correct horse").unwrap().as_bytes(), &key);
+    assert_eq!(read.open("wrong horse").err(), Some(WRONG_PASSPHRASE));
+    let session = keystore::unlock(false, &path, "correct horse", 2).unwrap();
+    assert_eq!(session.master_address(), master);
+    assert!(session.next_nonce(5) < session.next_nonce(5));
+    assert!(keystore::unlock(true, &path, "correct horse", 2).unwrap_err().contains("for testnet"));
+    assert!(keystore::unlock(false, &path, "correct horse", u64::MAX).unwrap_err().contains("expired"));
+
+    let mut tampered: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    tampered["master_address"] = json!("0x9999999999999999999999999999999999999999");
+    let tampered: Keystore = serde_json::from_value(tampered).unwrap();
+    assert_eq!(tampered.open("correct horse").err(), Some(WRONG_PASSPHRASE));
+
+    assert_eq!(keystore::reset(&path).unwrap(), 1);
+    assert!(!path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn decimals_parse_and_print_on_the_wire_exactly() {
+    for (text, value) in [("1900.50", 190_050_000_000), ("0.00000001", 1), ("-2.5", -250_000_000), ("1.000000005", 100_000_001), ("42", 42 * SCALE), (".5", 50_000_000)] {
+        assert_eq!(num::parse(text), Some(value), "{text}");
+    }
+    for bad in ["", ".", "abc", "1.2.3", "1e5", "--1", "1,000"] {
+        assert_eq!(num::parse(bad), None, "{bad:?}");
+    }
+    for (value, text) in [(190_050_000_000, "1900.5"), (0, "0"), (-1, "-0.00000001"), (2_000_000, "0.02"), (42 * SCALE, "42")] {
+        assert_eq!(num::wire(value), text);
+        assert_eq!(num::parse(text), Some(value));
+    }
+}
+
+#[test]
+fn rounded_prices_are_always_valid_at_the_venue_and_round_the_right_way() {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..20_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let raw = (x % 2_000_000_000_000_000) as i64 + 1;
+        let szd = (x >> 40) as u8 % 6;
+        for up in [false, true] {
+            let px = num::round_px(raw, szd, up);
+            if px == 0 {
+                assert!(!up && raw < SCALE, "only a sub-unit price rounding down may vanish");
+                continue;
+            }
+            assert!(num::is_valid_px(px, szd), "{raw} szd {szd} up {up} -> {px}");
+            assert!(if up { px >= raw } else { px <= raw }, "{raw} szd {szd} up {up} -> {px}");
+        }
+        assert!(num::passive_px(raw, true, szd) <= raw && num::passive_px(raw, false, szd) >= raw);
+    }
+    let reference = 50_000 * SCALE;
+    assert_eq!(num::marketable_px(reference, true, 5), 52_500 * SCALE);
+    assert_eq!(num::marketable_px(reference, false, 5), 47_500 * SCALE);
+}
+
+fn levels(expected: &Value) -> Vec<(i64, i64)> {
+    expected.as_array().unwrap().iter().map(|l| (num::scaled(l[0].as_str().unwrap()), num::scaled(l[1].as_str().unwrap()))).collect()
+}
+
+fn book_events(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> Vec<(u64, Vec<Level>, Vec<Level>)> {
+    let mut out = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let Event::Book { time, bids, asks, .. } = event {
+            out.push((time, bids, asks));
+        }
+    }
+    out
+}
+
+#[test]
+fn l2_diffs_rebuild_the_book_the_venue_describes() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ws/l2_btc.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut feed = Feed::new(tx);
+    let messages = fixture["messages"].as_array().unwrap();
+    for message in messages {
+        assert_eq!(feed.on_text(&message.to_string()), None);
+    }
+    let books = book_events(&mut rx);
+    assert_eq!(books.len(), messages.len());
+    let (time, bids, asks) = books.last().unwrap();
+    let pairs = |side: &[Level]| side.iter().map(|l| (l.px, l.sz)).collect::<Vec<_>>();
+    assert_eq!(*time, fixture["expected_time"].as_u64().unwrap());
+    assert_eq!(pairs(bids), levels(&fixture["expected_bids"]));
+    assert_eq!(pairs(asks), levels(&fixture["expected_asks"]));
+}
+
+#[test]
+fn a_diff_that_does_not_fit_asks_for_a_fresh_snapshot() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut feed = Feed::new(tx);
+    let snapshot = json!({"channel": "l2", "data": {"s": {"coin": "BTC", "time": 10, "levels": [
+        [{"px": "100", "sz": "1", "n": 1}, {"px": "99", "sz": "2", "n": 1}],
+        [{"px": "101", "sz": "1", "n": 1}]]}}})
+    .to_string();
+    let diff = |t: u64, l: Value, r: Value| json!({"channel": "l2", "data": {"u": {"c": "BTC", "t": t, "l": l, "r": r}}}).to_string();
+    assert_eq!(feed.on_text(&snapshot), None);
+    let ok = diff(11, json!([[{"p": "100", "s": "3"}, {"p": "98", "s": "4"}], []]), json!([[1], []]));
+    assert_eq!(feed.on_text(&ok), None);
+    let (_, bids, _) = book_events(&mut rx).pop().unwrap();
+    assert_eq!(bids.iter().map(|l| (l.px / SCALE, l.sz / SCALE)).collect::<Vec<_>>(), [(100, 3), (98, 4)]);
+
+    assert_eq!(feed.on_text(&diff(5, json!([[], []]), json!([[9], []]))), None, "an older diff is ignored");
+    assert_eq!(feed.on_text(&diff(12, json!([[], []]), json!([[9], []]))), Some("BTC".into()));
+    assert_eq!(feed.on_text(&ok), None, "diffs are dropped until the next snapshot");
+    book_events(&mut rx);
+    assert_eq!(feed.on_text(&snapshot), None);
+    assert_eq!(feed.on_text(&diff(13, json!([[{"p": "102", "s": "1"}], []]), json!([[], []]))), Some("BTC".into()), "a crossed book resyncs");
+}
+
+#[test]
+fn exchange_replies_map_to_per_order_errors() {
+    let refused = json!({"status": "err", "response": "User or API Wallet does not exist."});
+    assert_eq!(wire::errors(&refused, 2), vec![Some("User or API Wallet does not exist.".to_string()); 2]);
+    let mixed = json!({"status": "ok", "response": {"type": "order", "data": {"statuses": [
+        {"resting": {"oid": 1}}, {"error": "Order must have minimum value of $10."}, {"filled": {"oid": 2}}, "waitingForTrigger"]}}});
+    assert_eq!(wire::errors(&mixed, 4), vec![None, Some("Order must have minimum value of $10.".to_string()), None, None]);
+    let batch = json!({"status": "ok", "response": {"type": "order", "data": {"status": {"error": "Too many open orders"}}}});
+    assert_eq!(wire::errors(&batch, 1), vec![Some("Too many open orders".to_string())]);
+    assert_eq!(wire::errors(&json!({"status": "ok", "response": {"type": "default"}}), 1), vec![None]);
+}
+
+fn order(oid: u64, status: Status) -> Order {
+    Order { coin: "BTC".into(), side: "B".into(), limit_px: 50_000 * SCALE, sz: SCALE, orig_sz: SCALE, oid, timestamp: oid, status, ..Default::default() }
+}
+
+#[test]
+fn a_stale_open_orders_snapshot_keeps_live_changes_from_the_last_two_seconds() {
+    let missing = std::env::temp_dir().join(format!("parsec-test-missing-{}", std::process::id())).join("keystore-testnet.json");
+    let mut m = Model::new(Venue::offline(false), missing);
+    let mut trigger = order(2, Status::Open);
+    trigger.is_trigger = true;
+    trigger.trigger_px = 49_000 * SCALE;
+    trigger.order_type = "Stop Market".into();
+    m.apply(Event::OpenOrders(vec![trigger]));
+    m.apply(Event::OrderUpdates(vec![order(1, Status::Open), order(2, Status::Open)]));
+    let open = |m: &Model| m.open_orders.iter().map(|o| o.oid).collect::<Vec<_>>();
+    assert_eq!(open(&m), [2, 1]);
+    assert!(m.open_orders[0].is_trigger && m.open_orders[0].trigger_px == 49_000 * SCALE, "an update keeps the trigger it lacks");
+
+    m.apply(Event::OrderUpdates(vec![order(2, Status::Canceled)]));
+    assert_eq!(open(&m), [1]);
+    m.apply(Event::OpenOrders(vec![order(2, Status::Open)]));
+    assert_eq!(open(&m), [1], "a snapshot taken before the cancel and the new order landed is corrected");
+    assert_eq!(m.history.back().map(|o| (o.oid, o.status)), Some((2, Status::Canceled)));
+}

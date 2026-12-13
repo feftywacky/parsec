@@ -1,0 +1,1071 @@
+use crate::num::{SCALE, mul_div, notional};
+use crate::venue::sign::Session;
+use crate::venue::wire::*;
+use crate::venue::{Event, Fetch, Venue, keystore, now_ms};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use zeroize::Zeroizing;
+
+pub const INTERVALS: [(&str, u64); 11] = [
+    ("1s", 1_000),
+    ("5s", 5_000),
+    ("10s", 10_000),
+    ("30s", 30_000),
+    ("1m", 60_000),
+    ("5m", 300_000),
+    ("15m", 900_000),
+    ("30m", 1_800_000),
+    ("1h", 3_600_000),
+    ("4h", 14_400_000),
+    ("1d", 86_400_000),
+];
+pub const FIRST_VENUE: usize = 4;
+pub const ONE_MINUTE: usize = 4;
+pub const AGGREGATIONS: [(i8, u8); 7] = [(-1, 0), (5, 0), (5, 2), (5, 5), (4, 0), (3, 0), (2, 0)];
+const CANDLE_CAP: usize = 5000;
+pub const FILL_CAP: usize = 2000;
+const FUNDING_CAP: usize = 2000;
+const HISTORY_CAP: usize = 512;
+const NOTICE_CAP: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+pub struct FeedClock {
+    last: Option<Instant>,
+    pub cadence_ms: u64,
+}
+
+impl FeedClock {
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last {
+            let gap = now.duration_since(last).as_millis() as u64;
+            self.cadence_ms = if self.cadence_ms == 0 { gap } else { (self.cadence_ms * 7 + gap) / 8 };
+        }
+        self.last = Some(now);
+    }
+
+    pub fn age_ms(&self) -> Option<u64> {
+        self.last.map(|last| last.elapsed().as_millis() as u64)
+    }
+
+    pub fn quiet(&self) -> bool {
+        self.age_ms().is_some_and(|age| age > 5_000u64.max(self.cadence_ms * 10))
+    }
+}
+
+#[derive(Default)]
+pub struct Market {
+    pub bids: Vec<Level>,
+    pub asks: Vec<Level>,
+    pub book_time: u64,
+    pub bid: Option<Level>,
+    pub ask: Option<Level>,
+    pub bbo_time: u64,
+    pub ctx: AssetCtx,
+    pub trades: VecDeque<Trade>,
+    pub candles: [Vec<Candle>; 11],
+    pub book_clock: FeedClock,
+    pub bbo_clock: FeedClock,
+    pub ctx_clock: FeedClock,
+}
+
+impl Market {
+    pub fn touch(&self, is_buy: bool) -> i64 {
+        let level = if is_buy { self.ask } else { self.bid };
+        level.map_or(0, |l| l.px)
+    }
+
+    pub fn mid(&self) -> i64 {
+        match (self.bid, self.ask) {
+            (Some(b), Some(a)) => b.px + (a.px - b.px) / 2,
+            _ => 0,
+        }
+    }
+
+    pub fn display_book(&self) -> (Vec<Level>, Vec<Level>) {
+        let fresh = self.bbo_time >= self.book_time;
+        let (bid, ask) = (self.bid.filter(|_| fresh), self.ask.filter(|_| fresh));
+        let step = [&self.bids, &self.asks]
+            .iter()
+            .flat_map(|side| side.windows(2).map(|w| (w[1].px - w[0].px).abs()))
+            .filter(|gap| *gap > 0)
+            .min()
+            .unwrap_or(0);
+        let mut bids = merge_side(true, &self.bids, bid, step);
+        let mut asks = merge_side(false, &self.asks, ask, step);
+        if let (Some(b), Some(a)) = (bids.first().copied(), asks.first().copied()) {
+            if b.px >= a.px {
+                if bid.is_some() {
+                    asks.retain(|l| l.px > b.px);
+                } else {
+                    bids.retain(|l| l.px < a.px);
+                }
+            }
+        }
+        (bids, asks)
+    }
+
+    fn reset_book(&mut self) {
+        self.bids.clear();
+        self.asks.clear();
+        self.book_time = 0;
+        self.book_clock = FeedClock::default();
+    }
+
+    fn reset(&mut self) {
+        self.reset_book();
+        self.bid = None;
+        self.ask = None;
+        self.bbo_time = 0;
+        self.bbo_clock = FeedClock::default();
+        self.ctx_clock = FeedClock::default();
+        for series in &mut self.candles[FIRST_VENUE..] {
+            series.clear();
+        }
+    }
+}
+
+fn merge_side(is_bid: bool, levels: &[Level], touch: Option<Level>, step: i64) -> Vec<Level> {
+    let better = |px: i64, than: i64| if is_bid { px > than } else { px < than };
+    let mut out: Vec<Level> = Vec::with_capacity(levels.len() + 1);
+    let mut touch_px = 0;
+    if let Some(t) = touch.filter(|t| t.sz > 0) {
+        touch_px = match levels.first() {
+            Some(first) if step > 0 => {
+                let (mut k, rem) = ((t.px - first.px) / step, (t.px - first.px) % step);
+                if is_bid && rem < 0 {
+                    k -= 1;
+                } else if !is_bid && rem > 0 {
+                    k += 1;
+                }
+                first.px + k * step
+            }
+            _ => t.px,
+        };
+        if !levels.iter().any(|l| l.px == touch_px) || touch_px == t.px {
+            out.push(Level { px: touch_px, sz: t.sz });
+        }
+    }
+    for level in levels {
+        if out.len() >= crate::venue::ws::MAX_LEVELS {
+            break;
+        }
+        let traded_through = touch_px != 0 && better(level.px, touch_px);
+        let deeper = out.last().is_none_or(|last| better(last.px, level.px));
+        if level.sz > 0 && !traded_through && deeper {
+            out.push(*level);
+        }
+    }
+    out
+}
+
+pub struct Sweep {
+    pub avg_px: i64,
+    pub filled: i64,
+    pub unfilled: i64,
+    pub slippage_bps: i64,
+}
+
+pub fn sweep(levels: &[Level], is_buy: bool, requested: i64, limit: i64, reference: i64) -> Sweep {
+    let (mut cost, mut filled) = (0i128, 0i64);
+    for level in levels {
+        if filled >= requested || (limit > 0 && if is_buy { level.px > limit } else { level.px < limit }) {
+            break;
+        }
+        let take = (requested - filled).min(level.sz);
+        cost += level.px as i128 * take as i128;
+        filled += take;
+    }
+    let avg_px = if filled > 0 { (cost / filled as i128) as i64 } else { 0 };
+    let slippage_bps = if filled > 0 && reference > 0 {
+        let diff = if is_buy { avg_px - reference } else { reference - avg_px };
+        (diff as i128 * 10_000 / reference as i128) as i64
+    } else {
+        0
+    };
+    Sweep { avg_px, filled, unfilled: requested - filled, slippage_bps }
+}
+
+fn apply_candle(series: &mut Vec<Candle>, candle: Candle) {
+    match series.last() {
+        None => series.push(candle),
+        Some(last) if candle.open_ms > last.open_ms => {
+            if series.len() == CANDLE_CAP {
+                series.remove(0);
+            }
+            series.push(candle);
+        }
+        _ => {
+            let len = series.len();
+            if let Some(slot) = series[len.saturating_sub(4)..].iter_mut().find(|c| c.open_ms == candle.open_ms) {
+                *slot = candle;
+            }
+        }
+    }
+}
+
+fn backfill(series: &mut Vec<Candle>, items: &[Candle]) {
+    if items.is_empty() {
+        return;
+    }
+    let (mut i, mut j) = (series.len(), items.len());
+    let mut merged = Vec::with_capacity((i + j).min(CANDLE_CAP));
+    while merged.len() < CANDLE_CAP && (i > 0 || j > 0) {
+        let take_cached = if i > 0 && j > 0 {
+            let (cached, fresh) = (series[i - 1], items[j - 1]);
+            if cached.open_ms == fresh.open_ms {
+                let take = cached.n >= fresh.n;
+                if take { j -= 1 } else { i -= 1 }
+                take
+            } else {
+                cached.open_ms > fresh.open_ms
+            }
+        } else {
+            j == 0
+        };
+        merged.push(if take_cached {
+            i -= 1;
+            series[i]
+        } else {
+            j -= 1;
+            items[j]
+        });
+    }
+    merged.reverse();
+    *series = merged;
+}
+
+fn fold_trade(series: &mut Vec<Candle>, trade: &Trade, width: u64) {
+    let open_ms = trade.time - trade.time % width;
+    match series.last_mut() {
+        Some(bar) if open_ms < bar.open_ms => {}
+        Some(bar) if bar.open_ms == open_ms => {
+            bar.c = trade.px;
+            bar.h = bar.h.max(trade.px);
+            bar.l = bar.l.min(trade.px);
+            bar.v += trade.sz;
+            bar.n += 1;
+        }
+        _ => {
+            let (px, sz) = (trade.px, trade.sz);
+            apply_candle(series, Candle { open_ms, o: px, h: px, l: px, c: px, v: sz, n: 1 });
+        }
+    }
+}
+
+pub fn initial_margin(value: i64, leverage: u32) -> i64 {
+    if value <= 0 || leverage == 0 { 0 } else { value / leverage as i64 }
+}
+
+pub fn fee_estimate(value: i64, rate: i64) -> i64 {
+    mul_div(value, rate, SCALE)
+}
+
+pub fn qty_from_notional(value: i64, px: i64) -> i64 {
+    if value <= 0 || px <= 0 { 0 } else { mul_div(value, SCALE, px) }
+}
+
+pub fn maintenance_rate(max_leverage: u32) -> i64 {
+    if max_leverage == 0 { 0 } else { SCALE / (2 * max_leverage as i64) }
+}
+
+pub fn maintenance_margin(value: i64, rate: i64) -> i64 {
+    mul_div(value.abs(), rate, SCALE)
+}
+
+pub fn roe_from_price_move(pct: i64, leverage: u32) -> i64 {
+    if leverage == 0 { pct } else { pct.saturating_mul(leverage as i64) }
+}
+
+pub fn stop_beyond_liquidation(stop: i64, liquidation: i64, signed_size: i64) -> bool {
+    if stop <= 0 || liquidation <= 0 || signed_size == 0 {
+        return false;
+    }
+    if signed_size > 0 { stop <= liquidation } else { stop >= liquidation }
+}
+
+pub fn estimated_liquidation(entry: i64, signed_size: i64, margin_available: i64, rate: i64) -> i64 {
+    if entry <= 0 || signed_size == 0 || margin_available < 0 || !(0..SCALE).contains(&rate) {
+        return 0;
+    }
+    let side: i128 = if signed_size > 0 { 1 } else { -1 };
+    let denominator = SCALE as i128 - side * rate as i128;
+    if denominator <= 0 {
+        return 0;
+    }
+    let size = (signed_size as i128).abs();
+    let scale = SCALE as i128;
+    let movement = margin_available as i128 * scale * scale / (size * denominator);
+    let result = entry as i128 - side * movement;
+    if result <= 0 || result > i64::MAX as i128 { 0 } else { result as i64 }
+}
+
+pub fn blended_entry(old_entry: i64, old_size: i64, new_entry: i64, new_size: i64) -> i64 {
+    let (a, b) = ((old_size as i128).abs(), (new_size as i128).abs());
+    if a + b <= 0 {
+        return new_entry;
+    }
+    ((old_entry as i128 * a + new_entry as i128 * b) / (a + b)) as i64
+}
+
+pub fn cost_basis(p: &Position) -> i64 {
+    initial_margin(notional(p.entry_px, p.szi.abs()), p.leverage.value)
+}
+
+#[derive(Default)]
+pub struct Realized {
+    pub pnl: i64,
+    pub fees: i64,
+    pub fills: u32,
+    pub complete: bool,
+}
+
+pub fn realized_since_open<'a>(szi: i64, fills: impl Iterator<Item = &'a Fill>) -> Realized {
+    let mut out = Realized { complete: szi == 0, ..Realized::default() };
+    if szi == 0 {
+        return out;
+    }
+    let mut size = szi;
+    for f in fills.filter(|f| f.sz > 0) {
+        let before = size - if f.side == "B" { f.sz } else { -f.sz };
+        out.fills += 1;
+        if before != 0 && (before > 0) != (size > 0) {
+            let fee = mul_div(f.fee, size.abs(), f.sz);
+            out.pnl -= fee;
+            out.fees += fee;
+            out.complete = true;
+            return out;
+        }
+        out.pnl += f.closed_pnl - f.fee;
+        out.fees += f.fee;
+        if before == 0 {
+            out.complete = true;
+            return out;
+        }
+        size = before;
+    }
+    out
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Marks {
+    pub account_value: i64,
+    pub cross_account_value: i64,
+    pub total_margin_used: i64,
+    pub total_ntl_pos: i64,
+    pub withdrawable: i64,
+    pub cross_maintenance: i64,
+}
+
+fn apply_live_mark(m: &mut Marks, p: &Position, live_mark: i64, rate: i64) {
+    let size = p.szi.abs();
+    if live_mark <= 0 || size <= 0 || p.position_value == 0 || p.leverage.value == 0 {
+        return;
+    }
+    let snap = p.position_value.abs();
+    let live = notional(live_mark, size);
+    let d_value = live - snap;
+    let d_unrealized = if p.szi > 0 { d_value } else { -d_value };
+    m.account_value += d_unrealized;
+    m.total_ntl_pos += d_value;
+    if !p.leverage.is_cross() {
+        m.total_margin_used += d_unrealized;
+        return;
+    }
+    let d_margin = initial_margin(live, p.leverage.value) - initial_margin(snap, p.leverage.value);
+    m.cross_account_value += d_unrealized;
+    m.total_margin_used += d_margin;
+    m.withdrawable += d_unrealized - d_margin;
+    if rate > 0 {
+        m.cross_maintenance += maintenance_margin(live, rate) - maintenance_margin(snap, rate);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Conn {
+    pub seen: bool,
+    pub up: bool,
+    pub rtt_us: u32,
+    pub reconnects: u32,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Auth {
+    NoKeystore,
+    Locked,
+    Unlocking,
+    Unlocked,
+    Failed(String),
+    Expired,
+}
+
+pub struct Notice {
+    pub level: u8,
+    pub text: String,
+}
+
+pub enum Setup {
+    Idle,
+    Working(String),
+    Failed(String),
+}
+
+pub struct Model {
+    pub venue: Venue,
+    pub mainnet: bool,
+    pub keystore: PathBuf,
+    pub keystore_header: Option<keystore::Keystore>,
+    pub universe: Vec<AssetInfo>,
+    index: HashMap<String, usize>,
+    pub coin: String,
+    pub interval: usize,
+    subscribed: u16,
+    pub aggregation: usize,
+    pub markets: HashMap<String, Market>,
+    pub session: Option<Arc<Session>>,
+    unlocking: bool,
+    unlock_error: Option<String>,
+    pub setup: Setup,
+    pub account: Option<Clearinghouse>,
+    account_time: u64,
+    pub spot: Option<(i64, i64)>,
+    pub asset_data: Option<(String, AssetData)>,
+    pub fees: Option<Fees>,
+    pub rate_budget: Option<i64>,
+    pub open_orders: Vec<Order>,
+    live: VecDeque<(Instant, bool, Order)>,
+    pub history: VecDeque<Order>,
+    pub fills: Vec<Fill>,
+    fill_ids: HashSet<u64>,
+    pub funding: Vec<Funding>,
+    funding_keys: HashSet<(String, u64)>,
+    pub notices: VecDeque<Notice>,
+    pub notices_pushed: u64,
+    pub conn: [Conn; 2],
+    history_fetched: bool,
+    last_meta_fetch: u64,
+    last_account_poll: u64,
+    last_slow_poll: u64,
+    last_rate_notice: u64,
+}
+
+trait HasCoin {
+    fn coin(&self) -> &str;
+}
+
+impl HasCoin for Order {
+    fn coin(&self) -> &str {
+        &self.coin
+    }
+}
+
+impl HasCoin for Fill {
+    fn coin(&self) -> &str {
+        &self.coin
+    }
+}
+
+impl HasCoin for Funding {
+    fn coin(&self) -> &str {
+        &self.coin
+    }
+}
+
+fn time_insert<T>(rows: &mut Vec<T>, row: T, cap: usize, time: impl Fn(&T) -> u64) -> bool {
+    let at = rows.partition_point(|r| time(r) <= time(&row));
+    if rows.len() == cap {
+        if at == 0 {
+            return false;
+        }
+        rows.remove(0);
+        rows.insert(at - 1, row);
+    } else {
+        rows.insert(at, row);
+    }
+    true
+}
+
+impl Model {
+    pub fn new(venue: Venue, keystore: PathBuf) -> Self {
+        Self {
+            mainnet: venue.mainnet,
+            keystore_header: keystore::Keystore::read(&keystore),
+            keystore,
+            venue,
+            universe: Vec::new(),
+            index: HashMap::new(),
+            coin: String::new(),
+            interval: ONE_MINUTE,
+            subscribed: 0,
+            aggregation: 0,
+            markets: HashMap::new(),
+            session: None,
+            unlocking: false,
+            unlock_error: None,
+            setup: Setup::Idle,
+            account: None,
+            account_time: 0,
+            spot: None,
+            asset_data: None,
+            fees: None,
+            rate_budget: None,
+            open_orders: Vec::new(),
+            live: VecDeque::new(),
+            history: VecDeque::new(),
+            fills: Vec::new(),
+            fill_ids: HashSet::new(),
+            funding: Vec::new(),
+            funding_keys: HashSet::new(),
+            notices: VecDeque::new(),
+            notices_pushed: 0,
+            conn: [Conn::default(); 2],
+            history_fetched: false,
+            last_meta_fetch: 0,
+            last_account_poll: 0,
+            last_slow_poll: 0,
+            last_rate_notice: 0,
+        }
+    }
+
+    pub fn auth(&self) -> Auth {
+        if self.session.is_some() {
+            return Auth::Unlocked;
+        }
+        if self.unlocking {
+            return Auth::Unlocking;
+        }
+        match &self.keystore_header {
+            None => Auth::NoKeystore,
+            Some(k) if now_ms() >= k.valid_until_ms => Auth::Expired,
+            Some(_) => self.unlock_error.clone().map_or(Auth::Locked, Auth::Failed),
+        }
+    }
+
+    pub fn asset(&self, coin: &str) -> Option<(u32, &AssetInfo)> {
+        self.index.get(coin).map(|&i| (i as u32, &self.universe[i]))
+    }
+
+    pub fn sz_decimals(&self, coin: &str) -> u8 {
+        self.asset(coin).map_or(0, |(_, a)| a.sz_decimals)
+    }
+
+    pub fn market(&self) -> Option<&Market> {
+        self.markets.get(&self.coin)
+    }
+
+    fn is_perp(&self, coin: &str) -> bool {
+        self.universe.is_empty() || self.index.contains_key(coin)
+    }
+
+    fn perps<T: HasCoin>(&self, rows: Vec<T>) -> Vec<T> {
+        rows.into_iter().filter(|row| self.is_perp(row.coin())).collect()
+    }
+
+    pub fn notice(&mut self, level: u8, text: impl Into<String>) {
+        if self.notices.len() == NOTICE_CAP {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(Notice { level, text: text.into() });
+        self.notices_pushed += 1;
+    }
+
+    fn master(&self) -> Option<String> {
+        self.session.as_ref().map(|s| s.master_address())
+    }
+
+    pub fn apply(&mut self, event: Event) {
+        match event {
+            Event::Meta(universe) => {
+                self.index = universe.iter().enumerate().map(|(i, a)| (a.name.clone(), i)).collect();
+                let initial = universe
+                    .iter()
+                    .find(|a| a.name == "BTC" && !a.is_delisted)
+                    .or_else(|| universe.iter().find(|a| !a.is_delisted))
+                    .map(|a| a.name.clone());
+                self.universe = universe;
+                if let (Some(coin), true) = (initial, self.coin.is_empty()) {
+                    self.select(&coin, ONE_MINUTE);
+                }
+            }
+            Event::Book { coin, time, bids, asks } => {
+                let market = self.markets.entry(coin).or_default();
+                (market.bids, market.asks, market.book_time) = (bids, asks, time);
+                market.book_clock.tick();
+            }
+            Event::Bbo { coin, time, bid, ask } => {
+                let market = self.markets.entry(coin).or_default();
+                (market.bid, market.ask, market.bbo_time) = (bid, ask, time);
+                market.bbo_clock.tick();
+            }
+            Event::Ctx { coin, ctx } => {
+                let market = self.markets.entry(coin).or_default();
+                market.ctx = ctx;
+                market.ctx_clock.tick();
+            }
+            Event::Trades(trades) => {
+                for trade in trades {
+                    let market = self.markets.entry(trade.coin.clone()).or_default();
+                    for (i, (_, width)) in INTERVALS[..FIRST_VENUE].iter().enumerate() {
+                        fold_trade(&mut market.candles[i], &trade, *width);
+                    }
+                    if market.trades.len() == 512 {
+                        market.trades.pop_front();
+                    }
+                    market.trades.push_back(trade);
+                }
+            }
+            Event::Candles { coin, interval, candles, snapshot } => {
+                let Some(i) = INTERVALS.iter().position(|(name, _)| *name == interval) else { return };
+                let series = &mut self.markets.entry(coin).or_default().candles[i];
+                if snapshot {
+                    backfill(series, &candles);
+                } else {
+                    candles.into_iter().for_each(|c| apply_candle(series, c));
+                }
+            }
+            Event::Account(mut state) => {
+                if state.time < self.account_time {
+                    return;
+                }
+                self.account_time = state.time;
+                state.asset_positions.retain(|p| self.is_perp(&p.position.coin));
+                self.account = Some(state);
+                if !self.history_fetched {
+                    if let Some(user) = self.master() {
+                        self.history_fetched = true;
+                        self.venue.fetch(Fetch::Fills(user.clone()));
+                        self.venue.fetch(Fetch::Funding(user.clone()));
+                        self.venue.fetch(Fetch::History(user));
+                        self.last_account_poll = 0;
+                    }
+                }
+            }
+            Event::Spot { total, hold } => self.spot = Some((total, hold)),
+            Event::AssetData { coin, data } => self.asset_data = Some((coin, data)),
+            Event::Fees(fees) => self.fees = Some(fees),
+            Event::RateBudget(remaining) => self.rate_budget = Some(remaining),
+            Event::RateLimited => {
+                let now = now_ms();
+                if now - self.last_rate_notice >= 10_000 {
+                    self.last_rate_notice = now;
+                    self.notice(1, "rate limited by the venue -- retrying");
+                }
+            }
+            Event::OpenOrders(orders) => {
+                self.open_orders = orders
+                    .into_iter()
+                    .filter(|o| self.is_perp(&o.coin))
+                    .map(|mut o| {
+                        o.status = Status::Open;
+                        o
+                    })
+                    .collect();
+                let recent: Vec<(bool, Order)> = self
+                    .live
+                    .iter()
+                    .filter(|(at, ..)| at.elapsed().as_millis() <= 2_000)
+                    .map(|(_, open, o)| (*open, o.clone()))
+                    .collect();
+                for (open, order) in recent {
+                    if open { self.upsert_open(order) } else { self.open_orders.retain(|o| o.oid != order.oid) }
+                }
+            }
+            Event::OrderUpdates(orders) => {
+                for mut order in self.perps(orders) {
+                    if order.status == Status::Open {
+                        self.note_live(true, &order);
+                        self.upsert_open(order);
+                        continue;
+                    }
+                    if let Some(prior) = self.open_orders.iter().find(|o| o.oid == order.oid) {
+                        order.reduce_only |= prior.reduce_only;
+                        if prior.is_trigger && !order.is_trigger {
+                            order.is_trigger = true;
+                            order.trigger_px = prior.trigger_px;
+                            order.order_type = prior.order_type.clone();
+                        }
+                    }
+                    self.open_orders.retain(|o| o.oid != order.oid);
+                    self.note_live(false, &order);
+                    self.record(order);
+                }
+            }
+            Event::History(orders) => {
+                for order in self.perps(orders) {
+                    self.record(order);
+                }
+            }
+            Event::Fills(fills) => {
+                for fill in self.perps(fills) {
+                    if self.fill_ids.insert(fill.tid) || fill.tid == 0 {
+                        time_insert(&mut self.fills, fill, FILL_CAP, |f| f.time);
+                    }
+                }
+            }
+            Event::Funding(rows) => {
+                for row in self.perps(rows) {
+                    if self.funding_keys.insert((row.coin.clone(), row.time)) {
+                        time_insert(&mut self.funding, row, FUNDING_CAP, |f| f.time);
+                    }
+                }
+            }
+            Event::Rejected { coin, reason } => {
+                self.notice(2, format!("order rejected: {reason}"));
+                self.push_history(Order { coin, status: Status::Rejected, err: reason, ..Order::default() });
+            }
+            Event::LeverageSet => self.fetch_asset_data(),
+            Event::Conn { user, up, rtt_us, reconnects } => self.on_conn(user, up, rtt_us, reconnects),
+            Event::Notice(level, text) => {
+                if level >= 2 {
+                    eprintln!("parsec: {text}");
+                }
+                self.notice(level, text);
+            }
+            Event::Unlocked(session) => {
+                self.venue.watch_account(session.master_address());
+                self.session = Some(session);
+                self.unlocking = false;
+                self.unlock_error = None;
+                self.setup = Setup::Idle;
+                self.keystore_header = keystore::Keystore::read(&self.keystore);
+            }
+            Event::UnlockFailed(reason) => {
+                self.unlocking = false;
+                self.unlock_error = Some(reason);
+            }
+            Event::Setup(progress) => self.setup = Setup::Working(progress),
+            Event::SetupFailed(reason) => self.setup = Setup::Failed(reason),
+        }
+    }
+
+    fn on_conn(&mut self, user: bool, up: bool, rtt_us: u32, reconnects: u32) {
+        let conn = &mut self.conn[user as usize];
+        let (was_up, was_seen) = (conn.up, conn.seen);
+        conn.seen = true;
+        conn.up = up;
+        conn.reconnects = reconnects;
+        if rtt_us != 0 {
+            conn.rtt_us = rtt_us;
+        }
+        if !up || was_up {
+            return;
+        }
+        if user {
+            if self.history_fetched {
+                if let Some(user) = self.master() {
+                    self.venue.fetch(Fetch::History(user));
+                }
+            }
+        } else if was_seen {
+            for i in FIRST_VENUE..INTERVALS.len() {
+                if self.subscribed & (1 << i) == 0 {
+                    continue;
+                }
+                if i == self.interval {
+                    self.fetch_candles(i);
+                } else {
+                    self.venue.unsubscribe(candle_payload(&self.coin, i));
+                    self.subscribed &= !(1 << i);
+                }
+            }
+        }
+    }
+
+    fn note_live(&mut self, open: bool, order: &Order) {
+        if self.live.len() == 64 {
+            self.live.pop_front();
+        }
+        self.live.push_back((Instant::now(), open, order.clone()));
+    }
+
+    fn upsert_open(&mut self, order: Order) {
+        match self.open_orders.iter_mut().find(|o| o.oid == order.oid) {
+            Some(held) => {
+                let mut merged = order;
+                merged.reduce_only = held.reduce_only;
+                if held.is_trigger && !merged.is_trigger {
+                    merged.is_trigger = true;
+                    merged.trigger_px = held.trigger_px;
+                    merged.order_type = held.order_type.clone();
+                }
+                *held = merged;
+            }
+            None => self.open_orders.push(order),
+        }
+    }
+
+    fn record(&mut self, order: Order) {
+        if order.status == Status::Rejected {
+            if let Some(newest) = self.history.back_mut() {
+                if newest.status == Status::Rejected && newest.oid == 0 && !newest.err.is_empty() && newest.coin == order.coin {
+                    let reason = std::mem::take(&mut newest.err);
+                    *newest = Order { err: reason, ..order };
+                    return;
+                }
+            }
+        }
+        self.push_history(order);
+    }
+
+    fn push_history(&mut self, order: Order) {
+        if order.oid != 0 {
+            if let Some(seen) = self.history.iter_mut().rev().find(|o| o.oid == order.oid && o.status == order.status) {
+                if (seen.timestamp == 0 && order.timestamp != 0) || (!seen.is_trigger && order.is_trigger) {
+                    *seen = order;
+                }
+                return;
+            }
+        }
+        if self.history.len() == HISTORY_CAP {
+            self.history.pop_front();
+        }
+        self.history.push_back(order);
+    }
+
+    pub fn tick(&mut self) {
+        let now = now_ms();
+        if self.universe.is_empty() && now - self.last_meta_fetch >= 5_000 {
+            self.last_meta_fetch = now;
+            self.venue.fetch(Fetch::Meta);
+        }
+        if now - self.last_account_poll < 4_000 {
+            return;
+        }
+        self.last_account_poll = now;
+        let Some(user) = self.master() else { return };
+        self.venue.fetch(Fetch::Account(user.clone()));
+        self.venue.fetch(Fetch::OpenOrders(user.clone()));
+        self.venue.fetch(Fetch::Spot(user.clone()));
+        self.fetch_asset_data();
+        if now - self.last_slow_poll >= 60_000 {
+            self.last_slow_poll = now;
+            self.venue.fetch(Fetch::Fees(user.clone()));
+            self.venue.fetch(Fetch::RateLimit(user));
+        }
+    }
+
+    fn fetch_asset_data(&self) {
+        if let (Some(user), false) = (self.master(), self.coin.is_empty()) {
+            self.venue.fetch(Fetch::AssetData { user, coin: self.coin.clone() });
+        }
+    }
+
+    fn fetch_candles(&self, interval: usize) {
+        let (name, width_ms) = INTERVALS[interval];
+        self.venue.fetch(Fetch::Candles { coin: self.coin.clone(), interval: name, width_ms });
+    }
+
+    fn streams(&self) -> [Value; 4] {
+        let coin = &self.coin;
+        [
+            json!({"type": "bbo", "coin": coin}),
+            l2_payload(coin, self.aggregation),
+            json!({"type": "trades", "coin": coin}),
+            json!({"type": "activeAssetCtx", "coin": coin}),
+        ]
+    }
+
+    pub fn select(&mut self, coin: &str, interval: usize) {
+        if self.asset(coin).is_none() {
+            return;
+        }
+        if coin != self.coin {
+            if !self.coin.is_empty() {
+                for payload in self.streams() {
+                    self.venue.unsubscribe(payload);
+                }
+                for i in FIRST_VENUE..INTERVALS.len() {
+                    if self.subscribed & (1 << i) != 0 {
+                        self.venue.unsubscribe(candle_payload(&self.coin, i));
+                    }
+                }
+                if let Some(market) = self.markets.get_mut(&self.coin) {
+                    market.reset();
+                }
+            }
+            self.coin = coin.to_string();
+            self.subscribed = 0;
+            self.asset_data = None;
+            for payload in self.streams() {
+                self.venue.subscribe(payload);
+            }
+            if self.account.is_some() {
+                self.fetch_asset_data();
+            }
+        }
+        self.set_interval(interval);
+    }
+
+    pub fn set_interval(&mut self, interval: usize) {
+        self.interval = interval;
+        if interval < FIRST_VENUE || self.coin.is_empty() || self.subscribed & (1 << interval) != 0 {
+            return;
+        }
+        self.subscribed |= 1 << interval;
+        self.venue.subscribe(candle_payload(&self.coin, interval));
+        self.fetch_candles(interval);
+    }
+
+    pub fn set_aggregation(&mut self, aggregation: usize) {
+        if aggregation == self.aggregation {
+            return;
+        }
+        if !self.coin.is_empty() {
+            self.venue.unsubscribe(l2_payload(&self.coin, self.aggregation));
+            if let Some(market) = self.markets.get_mut(&self.coin) {
+                market.reset_book();
+            }
+            self.venue.subscribe(l2_payload(&self.coin, aggregation));
+        }
+        self.aggregation = aggregation;
+    }
+
+    pub fn position(&self, coin: &str) -> Option<&Position> {
+        self.account.as_ref()?.asset_positions.iter().map(|p| &p.position).find(|p| p.coin == coin)
+    }
+
+    pub fn positions(&self) -> impl Iterator<Item = &Position> {
+        self.account.iter().flat_map(|a| a.asset_positions.iter().map(|p| &p.position))
+    }
+
+    pub fn live_mark(&self, coin: &str) -> i64 {
+        if coin != self.coin {
+            return 0;
+        }
+        self.market().map_or(0, |m| m.ctx.mark_px)
+    }
+
+    pub fn liquidation(&self, p: &Position) -> (i64, bool) {
+        if p.liquidation_px > 0 {
+            return (p.liquidation_px, false);
+        }
+        let rate = self.asset(&p.coin).map_or(0, |(_, a)| maintenance_rate(a.max_leverage));
+        let Some(account) = &self.account else { return (0, false) };
+        if p.szi == 0 || p.entry_px <= 0 || rate <= 0 {
+            return (0, false);
+        }
+        let available = if p.leverage.is_cross() {
+            account.margin_summary.account_value - account.cross_maintenance_margin_used
+        } else {
+            p.margin_used - maintenance_margin(p.position_value, rate)
+        };
+        if available < 0 {
+            return (0, false);
+        }
+        let estimate = estimated_liquidation(p.entry_px, p.szi, available, rate);
+        (estimate, estimate > 0)
+    }
+
+    pub fn marks(&self) -> Option<Marks> {
+        let a = self.account.as_ref()?;
+        let mut marks = Marks {
+            account_value: a.margin_summary.account_value,
+            cross_account_value: a.cross_margin_summary.account_value,
+            total_margin_used: a.margin_summary.total_margin_used,
+            total_ntl_pos: a.margin_summary.total_ntl_pos,
+            withdrawable: a.withdrawable,
+            cross_maintenance: a.cross_maintenance_margin_used,
+        };
+        if let Some(p) = self.position(&self.coin) {
+            let rate = self.asset(&p.coin).map_or(0, |(_, a)| maintenance_rate(a.max_leverage));
+            apply_live_mark(&mut marks, p, self.live_mark(&p.coin), rate);
+        }
+        Some(marks)
+    }
+
+    fn undeployed(&self, account_value: i64) -> i64 {
+        self.spot.map_or(0, |(total, _)| (total - account_value).max(0))
+    }
+
+    pub fn free_collateral(&self, withdrawable: i64) -> i64 {
+        let Some(a) = &self.account else { return 0 };
+        withdrawable.max(0) + self.undeployed(a.margin_summary.account_value)
+    }
+
+    pub fn cash_collateral(&self, free: i64) -> i64 {
+        let Some(a) = &self.account else { return 0 };
+        let (unrealized, cost): (i64, i64) = self.positions().map(|p| (p.unrealized_pnl, cost_basis(p))).fold((0, 0), |s, x| (s.0 + x.0, s.1 + x.1));
+        let value = a.margin_summary.account_value;
+        (self.undeployed(value) + (value - unrealized) - cost).min(free).max(0)
+    }
+
+    pub fn realized_total(&self) -> Realized {
+        let mut out = Realized::default();
+        for f in &self.fills {
+            out.pnl += f.closed_pnl - f.fee;
+            out.fees += f.fee;
+            out.fills += 1;
+        }
+        out
+    }
+
+    pub fn realized(&self, coin: &str, szi: i64) -> Realized {
+        realized_since_open(szi, self.fills.iter().rev().filter(|f| f.coin == coin))
+    }
+
+    pub fn funding_total(&self) -> i64 {
+        self.funding.iter().map(|f| f.usdc).sum()
+    }
+
+    pub fn place(&self, coin: &str, orders: Vec<OrderWire>, grouping: &'static str) -> bool {
+        let Some(session) = self.session.clone() else { return false };
+        let coins = vec![coin.to_string(); orders.len()];
+        self.venue.place(session, coins, orders, grouping);
+        true
+    }
+
+    pub fn cancel(&self, order: &Order) {
+        if let (Some(session), Some((asset, _))) = (self.session.clone(), self.asset(&order.coin)) {
+            self.venue.cancel(session, vec![(order.coin.clone(), asset, order.oid)]);
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        if let Some(session) = self.session.clone() {
+            self.venue.cancel_all(session, self.universe.iter().map(|a| a.name.clone()).collect());
+        }
+    }
+
+    pub fn set_leverage(&self, leverage: u32, cross: bool) {
+        if let (Some(session), Some((asset, _)), true) = (self.session.clone(), self.asset(&self.coin), self.account.is_some()) {
+            self.venue.set_leverage(session, asset, cross, leverage);
+        }
+    }
+
+    pub fn unlock(&mut self, passphrase: Zeroizing<String>) {
+        self.unlocking = true;
+        self.unlock_error = None;
+        self.venue.unlock(self.keystore.clone(), passphrase);
+    }
+
+    pub fn connect(&mut self, master_key: Zeroizing<String>, passphrase: Zeroizing<String>) {
+        self.setup = Setup::Working("Generating agent wallet...".into());
+        self.venue.connect(self.keystore.clone(), master_key, passphrase);
+    }
+
+    pub fn reset(&mut self) -> Result<(), String> {
+        if self.session.is_some() || self.unlocking {
+            return Err("cannot reset while an account is unlocked; restart parsec first".into());
+        }
+        keystore::reset(&self.keystore)?;
+        self.keystore_header = None;
+        self.unlock_error = None;
+        Ok(())
+    }
+}
+
+fn l2_payload(coin: &str, aggregation: usize) -> Value {
+    let (sig_figs, mantissa) = AGGREGATIONS[aggregation];
+    json!({"type": "l2", "c": coin, "s": (sig_figs > 0).then_some(sig_figs), "m": (mantissa > 0).then_some(mantissa)})
+}
+
+fn candle_payload(coin: &str, interval: usize) -> Value {
+    json!({"type": "candle", "coin": coin, "interval": INTERVALS[interval].0})
+}
+
+pub fn seconds_to_funding(now_ms: u64) -> u64 {
+    (3_600_000 - now_ms % 3_600_000) / 1000
+}
