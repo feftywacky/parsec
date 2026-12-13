@@ -57,7 +57,6 @@ struct Geom {
     gutter: f32,
     strip: f32,
     n: usize,
-    live: Option<Bounds<Pixels>>,
 }
 
 impl Geom {
@@ -184,16 +183,27 @@ impl State {
         self.auto_price = true;
     }
 
-    fn zoom_time(&mut self, notches: f32, anchor_x: Option<f32>) {
-        let anchor = anchor_x.map(|x| (x, self.bar_under(x)));
+    fn zoom_time(&mut self, notches: f32) {
         self.spacing = (self.spacing * ZOOM.powf(notches)).clamp(MIN_SPACING, MAX_SPACING);
-        if let Some((x, bar)) = anchor {
-            self.right_offset += bar - self.bar_under(x);
-        }
     }
 }
 
 impl Chart {
+    pub fn scale(&self) -> (bool, bool) {
+        let s = self.s.borrow();
+        (s.auto_price, s.log)
+    }
+
+    pub fn toggle_auto(&self) {
+        let mut s = self.s.borrow_mut();
+        s.auto_price = !s.auto_price;
+    }
+
+    pub fn toggle_log(&self) {
+        let mut s = self.s.borrow_mut();
+        s.log = !s.log;
+    }
+
     pub fn cancel_measure(&mut self) {
         let mut s = self.s.borrow_mut();
         s.measure.shown = false;
@@ -204,10 +214,6 @@ impl Chart {
     fn on_down(&self, pos: Point<Pixels>, clicks: usize, shift: bool) -> bool {
         let mut s = self.s.borrow_mut();
         let g = s.geom;
-        if g.live.is_some_and(|b| b.contains(&pos)) {
-            s.right_offset = DEFAULT_OFFSET;
-            return true;
-        }
         let (x, y) = (f32::from(pos.x), f32::from(pos.y));
         if g.in_plot(pos) {
             if clicks >= 2 {
@@ -318,6 +324,12 @@ impl Chart {
         changed
     }
 
+    pub fn release(&mut self) {
+        if self.s.borrow().grab != Grab::None {
+            self.on_up();
+        }
+    }
+
     pub fn on_up(&mut self) {
         let mut s = self.s.borrow_mut();
         if s.measure.dragging && s.grab == Grab::Plot && s.max_drag_sq > 16. {
@@ -335,10 +347,10 @@ impl Chart {
             ScrollDelta::Lines(d) => (d.x, d.y, None),
             ScrollDelta::Pixels(d) => (f32::from(d.x) / 40., f32::from(d.y) / 40., Some((f32::from(d.x), f32::from(d.y)))),
         };
-        let (x, y) = (f32::from(pos.x), f32::from(pos.y));
+        let y = f32::from(pos.y);
         if g.in_plot(pos) {
             if notches_y != 0. && !shift {
-                s.zoom_time(notches_y, Some(x));
+                s.zoom_time(notches_y);
             }
             let pan = match (pan_px, shift) {
                 (Some((dx, dy)), true) => (dx + dy) / s.spacing,
@@ -361,7 +373,7 @@ impl Chart {
                 (s.lo, s.hi) = (lo, hi);
             }
         } else if g.in_time_axis(pos) && notches_y != 0. {
-            s.zoom_time(notches_y, None);
+            s.zoom_time(notches_y);
         } else {
             return false;
         }
@@ -732,10 +744,10 @@ struct Layout {
     y1: f32,
     gutter: f32,
     strip: f32,
-    hitboxes: Option<[Hitbox; 4]>,
+    hitboxes: Option<[Hitbox; 3]>,
 }
 
-fn layout(bounds: Bounds<Pixels>, f: &Frame, s: &State, window: &mut Window) -> Layout {
+fn layout(bounds: Bounds<Pixels>, f: &Frame, window: &mut Window) -> Layout {
     let (ox, oy, w, h) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y), f32::from(bounds.size.width), f32::from(bounds.size.height));
     let n = f.candles.len();
     let probe = f.candles.last().map(|c| num::px(c.c, f.szd)).unwrap_or_default();
@@ -747,20 +759,12 @@ fn layout(bounds: Bounds<Pixels>, f: &Frame, s: &State, window: &mut Window) -> 
         return out;
     }
     let corners = |a: (f32, f32), b: (f32, f32)| Bounds::from_corners(point(px(a.0), px(a.1)), point(px(b.0), px(b.1)));
-    let live = live_button(x1, y1);
-    let show_live = (s.right_offset - DEFAULT_OFFSET).abs() > 1.;
     out.hitboxes = Some([
         window.insert_hitbox(corners((x0, y0), (x1, y1)), HitboxBehavior::Normal),
         window.insert_hitbox(corners((x1, y0), (x1 + gutter, y1)), HitboxBehavior::Normal),
         window.insert_hitbox(corners((x0, y1), (x1, y1 + strip)), HitboxBehavior::Normal),
-        window.insert_hitbox(if show_live { live } else { Bounds::default() }, HitboxBehavior::Normal),
     ]);
     out
-}
-
-fn live_button(x1: f32, y1: f32) -> Bounds<Pixels> {
-    const SIZE: f32 = 26.;
-    Bounds::new(point(px(x1 - SIZE - 12.), px(y1 - SIZE - 12.)), size(px(SIZE), px(SIZE)))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -827,16 +831,12 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
     let (lo, hi, log, spacing) = (s.lo, s.hi, s.log, s.spacing);
     let x_of = |bar: f64| x0 + ((bar - left_bar) * spacing as f64) as f32;
     let y_of = |price: f64| y1 - price_frac(price, lo, hi, log) as f32 * plot_h;
-    let show_live = (s.right_offset - DEFAULT_OFFSET).abs() > 1.;
-    s.geom = Geom { x0, x1, y0, y1, gutter, strip, n, live: show_live.then(|| live_button(x1, y1)) };
+    s.geom = Geom { x0, x1, y0, y1, gutter, strip, n };
 
     let dragging_plot = s.grab == Grab::Plot && s.dragged;
     window.set_cursor_style(if dragging_plot { CursorStyle::ClosedHand } else { CursorStyle::Crosshair }, &hitboxes[0]);
     window.set_cursor_style(CursorStyle::ResizeUpDown, &hitboxes[1]);
     window.set_cursor_style(CursorStyle::ResizeLeftRight, &hitboxes[2]);
-    if show_live {
-        window.set_cursor_style(CursorStyle::PointingHand, &hitboxes[3]);
-    }
 
     let hover = s.hover.filter(|p| s.geom.in_plot(*p) && !matches!(s.grab, Grab::PriceAxis | Grab::TimeAxis));
     let hover_index = hover.and_then(|p| {
@@ -1042,17 +1042,6 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
         draw(window, cx, &compact(to_f(k.v)), lx + w + 4., ly2, tint);
     }
 
-    if let Some(b) = s.geom.live {
-        let hovered = s.hover.is_some_and(|p| b.contains(&p));
-        let (bx, by, size) = (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width));
-        let ring: Hsla = if hovered { ACCENT.into() } else { grid };
-        window.paint_quad(quad(b, px(size * 0.5), hsla(RAISED, 0.92), px(1.), ring, BorderStyle::Solid));
-        let glyph: Hsla = if hovered { ACCENT.into() } else { MUTED.into() };
-        let (cx_, cy) = (bx + size * 0.5, by + size * 0.5);
-        polygon(window, &[(cx_ - 5., cy - 5.), (cx_ - 5., cy + 5.), (cx_ + 2., cy)], glyph);
-        rect(window, cx_ + 3., cy - 5., cx_ + 5., cy + 5., glyph);
-    }
-
     for v in &pticks {
         let y = y_of(to_f(*v));
         if y < y0 + 2. || y > y1 - 2. || !free(&taken, y, tag_half) {
@@ -1167,9 +1156,9 @@ impl Parsec {
     pub fn chart_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let active = self.active();
         let interval = self.panes[active].interval;
-        let (log, volume, auto, armed) = {
+        let (volume, armed) = {
             let s = self.panes[active].chart.s.borrow();
-            (s.log, s.volume, s.auto_price, s.measure.armed)
+            (s.volume, s.measure.armed)
         };
         let toggle = |id: &'static str, on: bool| {
             div()
@@ -1213,28 +1202,14 @@ impl Parsec {
                     .child(*label)
             }))
             .child(div().w(px(12.)))
-            .child(toggle("log", log).on_click(cx.listener(|this, _, _, cx| {
-                let mut s = this.active_chart();
-                s.log = !s.log;
-                cx.notify();
-            })))
             .child(toggle("vol", volume).on_click(cx.listener(|this, _, _, cx| {
                 let mut s = this.active_chart();
                 s.volume = !s.volume;
                 cx.notify();
             })))
-            .child(toggle("auto", auto).on_click(cx.listener(|this, _, _, cx| {
-                let mut s = this.active_chart();
-                s.auto_price = !s.auto_price;
-                cx.notify();
-            })))
             .child(toggle("measure", armed).on_click(cx.listener(|this, _, _, cx| {
                 let mut s = this.active_chart();
                 s.measure.armed = !s.measure.armed;
-                cx.notify();
-            })))
-            .child(toggle("reset", false).on_click(cx.listener(|this, _, _, cx| {
-                this.active_chart().reset();
                 cx.notify();
             })))
             .child(div().flex_1())
@@ -1300,7 +1275,7 @@ impl Parsec {
         let body = self.chart_body(k, cx);
         let picker = div()
             .child(
-                dropdown(("pane-coin", k), if coin.is_empty() { "--".to_string() } else { coin }, 110.)
+                dropdown_fit(("pane-coin", k), if coin.is_empty() { "--".to_string() } else { coin })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.active_pane = k;
                         this.toggle(Popup::PaneCoin(k), window, cx);
@@ -1327,6 +1302,40 @@ impl Parsec {
                 .tooltip(tip("Close this chart"))
                 .child("×")
         });
+        let (auto, log) = self.panes[k].chart.scale();
+        let corner = |id: &'static str, label: &'static str, on: bool, tooltip: &'static str| {
+            div()
+                .id((id, k))
+                .size(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .border_1()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .map(|d| if on { d.bg(TEXT).border_color(TEXT).text_color(BG) } else { d.border_color(BORDER).text_color(MUTED).hover(|s| s.border_color(MUTED).text_color(TEXT)) })
+                .tooltip(tip(tooltip))
+                .child(label)
+        };
+        let scale = div()
+            .absolute()
+            .right(px(5.))
+            .bottom(px(3.))
+            .flex()
+            .gap(px(3.))
+            .occlude()
+            .child(corner("auto", "A", auto, "Auto scale: fit prices to the candles on screen").on_click(cx.listener(move |this, _, _, cx| {
+                this.active_pane = k;
+                this.panes[k].chart.toggle_auto();
+                cx.notify();
+            })))
+            .child(corner("log", "L", log, "Log scale").on_click(cx.listener(move |this, _, _, cx| {
+                this.active_pane = k;
+                this.panes[k].chart.toggle_log();
+                cx.notify();
+            })));
         let header = div()
             .absolute()
             .top(px(6.))
@@ -1356,6 +1365,7 @@ impl Parsec {
             )
             .child(body)
             .child(header)
+            .child(scale)
             .when(n > 1 && k == self.active(), |d| d.child(div().absolute().inset_0().border_1().border_color(hsla(ACCENT, 0.8))))
             .into_any_element()
     }
@@ -1412,7 +1422,7 @@ impl Parsec {
             .child(
                 canvas(
                     move |bounds, window, _| {
-                        let l = layout(bounds, &frame, &state.borrow(), window);
+                        let l = layout(bounds, &frame, window);
                         (frame, l)
                     },
                     move |_, (frame, l), window, cx| paint(frame, l, &mut paint_state.borrow_mut(), window, cx),
