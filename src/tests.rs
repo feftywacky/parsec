@@ -4,7 +4,7 @@ use crate::model::Model;
 use crate::num::{self, SCALE};
 use crate::venue::keystore::{self, Keystore, WRONG_PASSPHRASE};
 use crate::venue::sign::{action_hash, approve_agent_digest, parse_address, sign_digest, sign_l1};
-use crate::venue::wire::{self, Cancel, CancelAction, LeverageAction, Level, Order, OrderAction, OrderWire, Status};
+use crate::venue::wire::{self, AssetInfo, Cancel, CancelAction, LeverageAction, Level, Order, OrderAction, OrderWire, Status};
 use crate::venue::ws::Feed;
 use crate::venue::{Event, Venue};
 use k256::ecdsa::SigningKey;
@@ -262,4 +262,20 @@ fn a_stale_open_orders_snapshot_keeps_live_changes_from_the_last_two_seconds() {
     m.apply(Event::OpenOrders(vec![order(2, Status::Open)]));
     assert_eq!(open(&m), [1], "a snapshot taken before the cancel and the new order landed is corrected");
     assert_eq!(m.history.back().map(|o| (o.oid, o.status)), Some((2, Status::Canceled)));
+}
+
+#[test]
+fn chart_panes_share_subscriptions_and_keep_what_another_pane_still_needs() {
+    let missing = std::env::temp_dir().join(format!("parsec-test-none-{}", std::process::id())).join("keystore-testnet.json");
+    let mut m = Model::new(Venue::offline(false), missing);
+    let asset = |name: &str| AssetInfo { name: name.into(), sz_decimals: 4, max_leverage: 40, is_delisted: false, only_isolated: false, margin_mode: None };
+    m.apply(Event::Meta(vec![asset("BTC"), asset("ETH")]));
+    let trades = |m: &Model, coin: &str| m.subs.iter().filter(|p| **p == json!({"type": "trades", "coin": coin})).count();
+    m.set_charts(&[("BTC".into(), 0), ("ETH".into(), 1)]);
+    assert_eq!((trades(&m, "BTC"), trades(&m, "ETH")), (1, 1));
+    m.select("ETH");
+    assert_eq!((trades(&m, "BTC"), trades(&m, "ETH")), (1, 1), "a pane still charting BTC keeps its trades");
+    assert!(m.subs.iter().all(|p| p["type"] == "trades" || p["coin"] != "BTC" && p["c"] != "BTC"), "BTC book feeds dropped");
+    m.set_charts(&[("ETH".into(), 0)]);
+    assert_eq!((trades(&m, "BTC"), trades(&m, "ETH")), (0, 1), "the trading coin keeps its trades when no pane needs them");
 }
