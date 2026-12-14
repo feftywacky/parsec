@@ -1,64 +1,37 @@
-# Parsec
+<p align="center">
+  <img src="assets/icon.png" width="112" alt="Parsec">
+</p>
 
-**A fast lightweight trading client for Hyperliquid perpetuals.**
+<h1 align="center">Parsec</h1>
 
-One small native binary. No browser, no Electron, no web stack. Keys are kept on your machine.
+<p align="center">A lightweight, fast desktop app for trading Hyperliquid perps.</p>
 
-![Parsec main window](assets/parsec.png)
+<p align="center">
+  <img src="assets/parsec.png" alt="Parsec">
+</p>
 
-## Getting started
+Parsec is written in Rust with [GPUI](https://www.gpui.rs), so it runs as a native app
+instead of a browser tab. It connects directly to Hyperliquid, and your keys never leave
+your computer.
 
-You need macOS and a stable Rust toolchain.
+## Run it
 
-```sh
-cargo run --release                # mainnet
-cargo run --release -- --testnet   # testnet
-```
-
-`--keystore=PATH` uses a keystore other than the default one in `~/.parsec`, and
-`PARSEC_FONT="Family Name"` replaces the interface font.
-
-### Connecting your account
-
-On first launch Parsec asks you to connect an account:
-
-1. Paste your wallet private key and pick a passphrase.
-2. Parsec creates a new agent wallet and uses your key for a single signature to approve it.
-3. Your key is wiped from memory right away. Only the agent key is saved, encrypted, in
-   your `~/.parsec` folder (readable only by you).
-
-After that, you unlock Parsec with your passphrase. Your main key is never stored, logged,
-or passed on the command line.
-
-## How it is built
-
-Parsec is one Rust crate with a [GPUI](https://www.gpui.rs) interface.
-
-| Module | Job |
-|---|---|
-| `venue` | WebSocket and REST, message decoding, order signing, the encrypted keystore |
-| `model` | market data, positions and orders, margin, liquidation and fill estimates |
-| `ui` | chart, book, ticket, positions and account dialogs |
-
-The network runs on its own small runtime and hands events to the interface, so the screen
-never waits on the network.
-
-Signing is checked against Hyperliquid's official test vectors.
-
-**Direct to the exchange.** Parsec connects straight to Hyperliquid's public API. No hosted
-website or third party server sits between you and your orders.
-
-## Tests
+macOS and stable Rust.
 
 ```sh
-cargo test
+cargo run --release              # mainnet
+cargo run --release -- --testnet
 ```
 
-## Scope
+## Your keys
 
-Parsec supports Hyperliquid **perpetuals only**. Spot trading and deposits/withdrawals are not
-supported yet.
+On first launch you paste your wallet key once. Parsec uses it to approve a fresh agent
+wallet, then forgets it. Only the agent key is saved, encrypted with your passphrase, in
+`~/.parsec`.
 
-Parsec is another window onto the same account as the Hyperliquid web app. Orders, positions
-and balances are read from the exchange, so an order placed in either one shows in both, and
-it rests until it fills or you cancel it. Closing Parsec cancels nothing.
+## Notes
+
+- Perps only for now. USDC moves between Arbitrum and Hyperliquid from inside the app.
+- It's the same account you see on the Hyperliquid site. Orders placed in one show up in
+  the other, and they stay open after you close Parsec.
+- `--keystore=PATH` points at a different keystore.
