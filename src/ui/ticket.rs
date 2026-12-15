@@ -1,3 +1,4 @@
+use super::dialogs::para;
 use super::input::{InputEvent, TextInput};
 use super::theme::*;
 use super::{Drag, Parsec, Popup};
@@ -149,6 +150,8 @@ pub struct Ticket {
     sl_pct: bool,
     settings_coin: String,
     settings_touched: bool,
+    pending_margin: Option<(String, u32, bool)>,
+    seen_refusals: u64,
     pub note: Option<(String, bool, u64)>,
 }
 
@@ -206,6 +209,8 @@ impl Ticket {
             sl_pct: false,
             settings_coin: String::new(),
             settings_touched: false,
+            pending_margin: None,
+            seen_refusals: 0,
             note: None,
         }
     }
@@ -228,8 +233,24 @@ impl Ticket {
         self.settings_touched = true;
     }
 
-    pub fn push_margin_setting(&self, m: &Model) {
-        m.set_leverage(self.leverage, self.cross);
+    pub fn request_margin_setting(&mut self, m: &Model) {
+        let coin = m.coin.clone();
+        let position = m.position(&coin).map(|p| (p.leverage.value, p.leverage.is_cross()));
+        let current = position.or_else(|| m.asset_data.as_ref().filter(|(c, _)| *c == coin).map(|(_, d)| (d.leverage.value, d.leverage.is_cross())));
+        if current == Some((self.leverage, self.cross)) {
+            return;
+        }
+        if position.is_some() {
+            self.pending_margin = Some((coin, self.leverage, self.cross));
+        } else {
+            m.set_leverage(&coin, self.leverage, self.cross);
+        }
+    }
+
+    pub fn cancel_margin_setting(&mut self) {
+        if self.pending_margin.take().is_some() {
+            self.settings_touched = false;
+        }
     }
 
     fn size_text(&self, entry_ref: i64, szd: u8) -> String {
@@ -255,11 +276,17 @@ impl Ticket {
     }
 
     fn set_margin_mode(&mut self, cross: bool, m: &Model) {
-        if self.cross != cross {
-            self.cross = cross;
-            self.settings_touched = true;
-            self.push_margin_setting(m);
+        if self.cross == cross {
+            return;
         }
+        if m.position(&m.coin).is_some() {
+            let text = format!("Close the {} position to switch margin mode: Hyperliquid does not allow it while one is open", m.coin);
+            self.note = Some((text, true, now_ms()));
+            return;
+        }
+        self.cross = cross;
+        self.settings_touched = true;
+        self.request_margin_setting(m);
     }
 }
 
@@ -275,6 +302,41 @@ fn kv(label: impl Into<SharedString>, value: impl Into<SharedString>, color: Rgb
 }
 
 impl Parsec {
+    pub fn margin_modal(&mut self, cx: &mut Context<Self>) -> Option<(&'static str, f32, Vec<AnyElement>)> {
+        let (coin, leverage, cross) = self.ticket.pending_margin.clone()?;
+        let Some(p) = self.m.position(&coin).cloned() else {
+            self.ticket.cancel_margin_setting();
+            return None;
+        };
+        let szd = self.m.sz_decimals(&coin);
+        let from = p.leverage.value;
+        let effect = match (cross, leverage > from) {
+            (false, true) => format!("The margin already posted stays with the position. Orders that add to it will post 1/{leverage} of their value."),
+            (false, false) => "Hyperliquid refuses this unless the position already holds enough margin for the lower leverage.".to_string(),
+            (true, true) => format!("Less of the account is held against the position. Orders that add to it will post 1/{leverage} of their value."),
+            (true, false) => "More of the account is held against the position. Hyperliquid refuses this if the account cannot cover it.".to_string(),
+        };
+        let body = vec![
+            txt(format!("Change {coin} leverage from {from}x to {leverage}x {}?", if cross { "cross" } else { "isolated" }), TEXT).into_any_element(),
+            para(format!("This applies to your open {} of {} {coin}, not only to new orders. {effect}", if p.szi > 0 { "long" } else { "short" }, num::qty(p.szi.abs(), szd)), MUTED).into_any_element(),
+            div().h(px(1.)).bg(BORDER).my_1().into_any_element(),
+            div()
+                .flex()
+                .gap_2()
+                .child(button("leverage-yes", "Change leverage", true).on_click(cx.listener(move |this, _, _, cx| {
+                    this.m.set_leverage(&coin, leverage, cross);
+                    this.ticket.pending_margin = None;
+                    cx.notify();
+                })))
+                .child(button("leverage-no", "Cancel", true).on_click(cx.listener(|this, _, _, cx| {
+                    this.ticket.cancel_margin_setting();
+                    cx.notify();
+                })))
+                .into_any_element(),
+        ];
+        Some(("Change Leverage", 460., body))
+    }
+
     fn submit_order(&mut self, s: Submission, coin: &str, cx: &mut Context<Self>) {
         let mut orders = vec![OrderWire::limit(s.asset, s.is_buy, s.px, s.sz, s.reduce_only, if s.market { "Ioc" } else { "Gtc" })];
         let mut grouping = "na";
@@ -321,6 +383,11 @@ impl Parsec {
         if t.settings_coin != coin {
             t.settings_coin = coin.clone();
             t.settings_touched = false;
+        }
+        if t.seen_refusals != m.margin_refusal.0 {
+            t.seen_refusals = m.margin_refusal.0;
+            t.settings_touched = false;
+            t.note = Some((format!("Leverage not changed: {}", m.margin_refusal.1), true, now_ms()));
         }
         let account = m.account.is_some();
         let asset_data = m.asset_data.as_ref().filter(|(c, _)| *c == coin).map(|(_, d)| d.clone()).filter(|_| account);

@@ -359,7 +359,7 @@ impl Parsec {
 
     fn end_drag(&mut self) {
         if self.drag.take() == Some(Drag::Leverage) {
-            self.ticket.push_margin_setting(&self.m);
+            self.ticket.request_margin_setting(&self.m);
         }
     }
 
@@ -468,6 +468,7 @@ impl Render for Parsec {
                     this.close_transfer(window, cx);
                 }
                 this.open = None;
+                this.ticket.cancel_margin_setting();
                 this.panels.confirm_close = None;
                 this.panels.confirm_all = false;
                 this.panels.tpsl = None;
