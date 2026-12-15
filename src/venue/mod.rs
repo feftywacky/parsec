@@ -51,7 +51,7 @@ pub enum Event {
     Fills(Vec<Fill>),
     Funding(Vec<Funding>),
     Rejected { coin: String, reason: String },
-    LeverageSet,
+    LeverageSet(Option<String>),
     Conn { user: bool, up: bool, rtt_us: u32, reconnects: u32 },
     Notice(u8, String),
     Unlocked(Arc<Session>),
@@ -343,12 +343,12 @@ impl Venue {
 
     pub fn set_leverage(&self, session: Arc<Session>, asset: u32, is_cross: bool, leverage: u32) {
         let venue = self.clone();
-        self.spawn_action(async move {
-            let response = venue.exchange(&session, LeverageAction { typ: "updateLeverage", asset, is_cross, leverage }).await?;
-            match wire::refusal(&response) {
-                Some(reason) => Err(reason.to_string()),
-                None => Ok(venue.send(Event::LeverageSet)),
-            }
+        self.handle.spawn(async move {
+            let refusal = match venue.exchange(&session, LeverageAction { typ: "updateLeverage", asset, is_cross, leverage }).await {
+                Ok(response) => wire::refusal(&response).map(str::to_string),
+                Err(e) => Some(e),
+            };
+            venue.send(Event::LeverageSet(refusal));
         });
     }
 

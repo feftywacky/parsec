@@ -303,6 +303,11 @@ pub fn cost_basis(p: &Position) -> i64 {
     initial_margin(notional(p.entry_px, p.szi.abs()), p.leverage.value)
 }
 
+pub fn roe_bps(pnl: i64, p: &Position) -> i64 {
+    let base = cost_basis(p);
+    if base > 0 { (pnl as i128 * 10_000 / base as i128) as i64 } else { 0 }
+}
+
 #[derive(Default)]
 pub struct Realized {
     pub pnl: i64,
@@ -436,6 +441,7 @@ pub struct Model {
     funding_keys: HashSet<(String, u64)>,
     pub notices: VecDeque<Notice>,
     pub notices_pushed: u64,
+    pub margin_refusal: (u64, String),
     pub conn: [Conn; 2],
     history_fetched: bool,
     last_meta_fetch: u64,
@@ -517,6 +523,7 @@ impl Model {
             funding_keys: HashSet::new(),
             notices: VecDeque::new(),
             notices_pushed: 0,
+            margin_refusal: (0, String::new()),
             conn: [Conn::default(); 2],
             history_fetched: false,
             last_meta_fetch: 0,
@@ -714,7 +721,14 @@ impl Model {
                 self.notice(2, format!("order rejected: {reason}"));
                 self.push_history(Order { coin, status: Status::Rejected, err: reason, ..Order::default() });
             }
-            Event::LeverageSet => self.fetch_asset_data(),
+            Event::LeverageSet(refusal) => {
+                if let Some(reason) = refusal {
+                    eprintln!("parsec: leverage not changed: {reason}");
+                    self.notice(2, format!("leverage not changed: {reason}"));
+                    self.margin_refusal = (self.margin_refusal.0 + 1, reason);
+                }
+                self.fetch_asset_data();
+            }
             Event::Conn { user, up, rtt_us, reconnects } => self.on_conn(user, up, rtt_us, reconnects),
             Event::Notice(level, text) => {
                 if level >= 2 {
@@ -1053,8 +1067,8 @@ impl Model {
         }
     }
 
-    pub fn set_leverage(&self, leverage: u32, cross: bool) {
-        if let (Some(session), Some((asset, _)), true) = (self.session.clone(), self.asset(&self.coin), self.account.is_some()) {
+    pub fn set_leverage(&self, coin: &str, leverage: u32, cross: bool) {
+        if let (Some(session), Some((asset, _)), true) = (self.session.clone(), self.asset(coin), self.account.is_some()) {
             self.venue.set_leverage(session, asset, cross, leverage);
         }
     }

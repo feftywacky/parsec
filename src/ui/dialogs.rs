@@ -158,7 +158,10 @@ impl Parsec {
             }
             None => match self.transfer_modal(cx) {
                 Some(found) => found,
-                None => self.position_modal(cx)?,
+                None => match self.margin_modal(cx) {
+                    Some(found) => found,
+                    None => self.position_modal(cx)?,
+                },
             },
         };
         Some(

@@ -1,7 +1,7 @@
 use super::input::{InputEvent, TextInput};
 use super::theme::*;
 use super::{Parsec, Popup};
-use crate::model::{self, AGGREGATIONS, FILL_CAP, cost_basis, seconds_to_funding};
+use crate::model::{self, AGGREGATIONS, FILL_CAP, cost_basis, roe_bps, seconds_to_funding};
 use crate::num::{self, SCALE, notional};
 use crate::venue::now_ms;
 use crate::venue::wire::{Fill, Order, OrderWire, Position, Status};
@@ -112,6 +112,25 @@ fn cell(text: impl Into<SharedString>, color: Rgba, width: f32) -> AnyElement {
 
 fn dash(width: f32) -> AnyElement {
     cell("--", MUTED, width)
+}
+
+const SIDE_BAR: f32 = 3.;
+
+fn market_cell(p: &Position, width: f32) -> AnyElement {
+    let side = if p.szi > 0 { BID } else { ASK };
+    div()
+        .w(px(width))
+        .h_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .bg(linear_gradient(90., linear_color_stop(side.opacity(0.2), 0.), linear_color_stop(side.opacity(0.), 1.)))
+        .child(div().w(px(SIDE_BAR)).h_full().bg(side))
+        .child(div().text_color(side).font_weight(FontWeight::SEMIBOLD).child(p.coin.clone()))
+        .child(txt(format!("{}x", p.leverage.value), side))
+        .child(txt(if p.leverage.is_cross() { "cross" } else { "isolated" }, MUTED))
+        .into_any_element()
 }
 
 fn row(cells: Vec<AnyElement>) -> Div {
@@ -455,8 +474,7 @@ impl Parsec {
         let (mark, live) = self.row_mark(p);
         if live && p.entry_px > 0 {
             let pnl = notional(mark - p.entry_px, p.szi);
-            let roe = if p.margin_used != 0 { (pnl as i128 * 10_000 / p.margin_used as i128) as i64 } else { 0 };
-            return (pnl, roe);
+            return (pnl, roe_bps(pnl, p));
         }
         (p.unrealized_pnl, p.return_on_equity / 10_000)
     }
@@ -505,7 +523,7 @@ impl Parsec {
             .child(div().id("realized").child(stat("Realized", num::usd_fine(settled), signed(settled), slot_w)).tooltip(tip(realized_tip)))
             .child(stat("of it funding", num::usd_fine(funding), signed(funding), slot_w))
             .child(stat("Margin used", num::usd(margin), TEXT, slot_w))
-            .child(div().id("cost").child(stat("Cost basis", num::usd(cost), TEXT, slot_w)).tooltip(tip("USDC posted to open the open positions: entry notional over leverage,\nsummed. Unlike margin used it does not move with the mark.")))
+            .child(div().id("cost").child(stat("Cost basis", num::usd(cost), TEXT, slot_w)).tooltip(tip("Entry value over leverage, summed over the open positions: the margin\nHyperliquid counts them as opened with. Unlike margin used it does not\nmove with the mark.")))
             .when(!positions.is_empty(), |d| {
                 d.child(button("close-all", "Close All", true).on_click(cx.listener(|this, _, _, cx| {
                     this.panels.confirm_all = true;
@@ -518,11 +536,11 @@ impl Parsec {
             ("Position Value", 120., None),
             ("Entry Price", 95., None),
             ("Mark Price", 95., None),
-            ("PnL (ROE %)", 180., Some("Unrealized, at the venue's mark price. ROE is that P&L over the margin\nbehind the position.")),
+            ("PnL (ROE %)", 180., Some("Unrealized, at the venue's mark price. ROE is that P&L over the Cost\ncolumn, as Hyperliquid computes it.")),
             ("Realized PnL", 105., Some("Closed P&L net of fees since this position opened, from the fill\nhistory held here. Not lifetime.")),
             ("Liq. Price", 115., Some("The venue's liquidation price, or this client's own estimate (marked\n'est') until the venue publishes one.")),
-            ("Margin", 105., Some("The venue's margin requirement at the current mark, so it moves with the\nprice and includes open P&L. The Cost column is the cash put in.")),
-            ("Cost", 105., Some("The USDC posted to open the position: entry price x size / leverage.\nApproximate if it was built at more than one leverage setting or topped\nup with isolated margin.")),
+            ("Margin", 105., Some("The venue's margin at the current mark, so it moves with the price. On an\nisolated position it also includes open P&L and any margin added.")),
+            ("Cost", 105., Some("Entry price x size / leverage: the margin Hyperliquid counts the\nposition as opened with, and the base of its ROE. Like Hyperliquid, it\nfollows the current leverage setting and leaves out margin added later.")),
             ("Funding", 95., Some("Funding settled on this position since it opened, as P&L: positive is\nfunding received, negative is funding paid.")),
             ("", 110., None),
         ];
@@ -530,8 +548,8 @@ impl Parsec {
         let body = if positions.is_empty() {
             empty("No open positions.")
         } else {
-            let head = div().flex().h(px(22.)).gap_2().items_center().border_b_1().border_color(BORDER).children(cols.iter().map(|(name, width, help)| {
-                let c = div().id(*name).w(px(*width)).flex_none().text_color(MUTED).child(*name);
+            let head = div().flex().h(px(22.)).gap_2().items_center().border_b_1().border_color(BORDER).children(cols.iter().enumerate().map(|(i, (name, width, help))| {
+                let c = div().id(*name).w(px(*width)).flex_none().text_color(MUTED).when(i == 0, |d| d.pl(px(SIDE_BAR + 6.))).child(*name);
                 match help {
                     Some(text) => c.tooltip(tip(*text)).into_any_element(),
                     None => c.into_any_element(),
@@ -590,7 +608,7 @@ impl Parsec {
         };
         let (close_coin, tpsl_coin) = (coin.clone(), coin.clone());
         row(vec![
-            div().w(px(w(0))).flex_none().flex().gap_1p5().child(p.coin.clone()).child(txt(format!("{}x {}", p.leverage.value, if p.leverage.is_cross() { "cross" } else { "isolated" }), MUTED)).into_any_element(),
+            market_cell(p, w(0)),
             cell(format!("{} {}", num::qty(p.szi, szd), p.coin), signed(p.szi), w(1)),
             cell(num::usd(p.position_value), TEXT, w(2)),
             cell(num::px(p.entry_px, szd), TEXT, w(3)),

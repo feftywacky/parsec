@@ -307,3 +307,27 @@ fn chart_panes_share_subscriptions_and_keep_what_another_pane_still_needs() {
     m.set_charts(&[("ETH".into(), 0)]);
     assert_eq!((trades(&m, "BTC"), trades(&m, "ETH")), (0, 1), "the trading coin keeps its trades when no pane needs them");
 }
+
+#[test]
+fn roe_matches_the_venue() {
+    let p: wire::Position = serde_json::from_value(json!({
+        "coin": "BTC", "szi": "-1.02454", "leverage": {"type": "isolated", "value": 8, "rawUsd": "56204.334062"},
+        "entryPx": "48734.2", "positionValue": "46772.30008", "unrealizedPnl": "3157.85752", "returnOnEquity": "0.5059639579",
+        "liquidationPx": "54180.8552077692", "marginUsed": "9432.033982", "maxLeverage": 40,
+        "cumFunding": {"allTime": "-208.663104", "sinceOpen": "-40.096703", "sinceChange": "-40.096703"}
+    }))
+    .unwrap();
+    assert_eq!(crate::model::roe_bps(p.unrealized_pnl, &p), p.return_on_equity / 10_000);
+    assert_eq!(crate::model::roe_bps(p.unrealized_pnl, &p), 5059);
+}
+
+#[test]
+fn refused_leverage_change_is_counted_once() {
+    let missing = std::env::temp_dir().join(format!("parsec-test-missing-{}", std::process::id())).join("keystore-testnet.json");
+    let mut m = Model::new(Venue::offline(false), missing);
+    m.apply(Event::LeverageSet(None));
+    assert_eq!(m.margin_refusal.0, 0);
+    let reason = "Isolated position does not have sufficient margin available to decrease leverage.";
+    m.apply(Event::LeverageSet(Some(reason.into())));
+    assert_eq!(m.margin_refusal, (1, reason.to_string()));
+}
