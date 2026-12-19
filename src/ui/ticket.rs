@@ -297,7 +297,7 @@ fn kv(label: impl Into<SharedString>, value: impl Into<SharedString>, color: Rgb
         .gap_2()
         .h(px(20.))
         .items_center()
-        .child(txt(label, MUTED))
+        .child(txt(label, pal().muted))
         .child(txt(value, color))
 }
 
@@ -317,9 +317,9 @@ impl Parsec {
             (true, false) => "More of the account is held against the position. Hyperliquid refuses this if the account cannot cover it.".to_string(),
         };
         let body = vec![
-            txt(format!("Change {coin} leverage from {from}x to {leverage}x {}?", if cross { "cross" } else { "isolated" }), TEXT).into_any_element(),
-            para(format!("This applies to your open {} of {} {coin}, not only to new orders. {effect}", if p.szi > 0 { "long" } else { "short" }, num::qty(p.szi.abs(), szd)), MUTED).into_any_element(),
-            div().h(px(1.)).bg(BORDER).my_1().into_any_element(),
+            txt(format!("Change {coin} leverage from {from}x to {leverage}x {}?", if cross { "cross" } else { "isolated" }), pal().text).into_any_element(),
+            para(format!("This applies to your open {} of {} {coin}, not only to new orders. {effect}", if p.szi > 0 { "long" } else { "short" }, num::qty(p.szi.abs(), szd)), pal().muted).into_any_element(),
+            div().h(px(1.)).bg(pal().border).my_1().into_any_element(),
             div()
                 .flex()
                 .gap_2()
@@ -371,7 +371,7 @@ impl Parsec {
     pub fn ticket_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let coin = self.m.coin.clone();
         let Some(info) = self.m.asset(&coin).map(|(asset, a)| (asset, a.sz_decimals, a.max_leverage, a.isolated_only())) else {
-            return div().p_3().child(txt("No instrument selected.", MUTED)).into_any_element();
+            return div().p_3().child(txt("No instrument selected.", pal().muted)).into_any_element();
         };
         let (asset, szd, max_lev, only_isolated) = info;
         let max_lev = if max_lev > 0 { max_lev } else { 50 };
@@ -582,23 +582,23 @@ impl Parsec {
         let available_blocked = account && !t.reduce_only && have_price && margin_required > 0 && margin_and_fee > available_margin;
         let max_blocked = sizing_ready && !t.reduce_only && max_qty > 0 && final_sz > max_qty;
         let (blocked, blocked_color) = if !account {
-            ((if signed_in { "Loading the account -- orders paused." } else { "Connect an account to trade." }).to_string(), WARN)
+            ((if signed_in { "Loading the account -- orders paused." } else { "Connect an account to trade." }).to_string(), pal().warn)
         } else if data_loading {
-            ("Loading account limits -- opening orders are paused.".to_string(), WARN)
+            ("Loading account limits -- opening orders are paused.".to_string(), pal().warn)
         } else if !have_price {
-            ((if t.market { "Waiting for a quote." } else { "Enter a price." }).to_string(), MUTED)
+            ((if t.market { "Waiting for a quote." } else { "Enter a price." }).to_string(), pal().muted)
         } else if final_sz <= 0 {
-            ("Enter a size.".to_string(), MUTED)
+            ("Enter a size.".to_string(), pal().muted)
         } else if available_blocked {
-            (format!("Needs {} USDC more margin than is available.", num::usd(margin_and_fee - available_margin)), ASK)
+            (format!("Needs {} USDC more margin than is available.", num::usd(margin_and_fee - available_margin)), pal().ask)
         } else if max_blocked {
             let excess = final_sz - max_qty;
-            (format!("Over the maximum order size by {} ({} USDC).", num::qty(excess, szd), num::usd(notional(final_px, excess))), ASK)
+            (format!("Over the maximum order size by {} ({} USDC).", num::qty(excess, szd), num::usd(notional(final_px, excess))), pal().ask)
         } else if tpsl_blocked {
             let which = if tp_leg.present && !tp_leg.valid { "take profit" } else { "stop loss" };
-            (format!("Fix or clear the {which} trigger: the venue rejects the whole order otherwise."), ASK)
+            (format!("Fix or clear the {which} trigger: the venue rejects the whole order otherwise."), pal().ask)
         } else {
-            (String::new(), MUTED)
+            (String::new(), pal().muted)
         };
         let submit_blocked = !have_price || final_sz <= 0 || !account || data_loading || available_blocked || max_blocked || tpsl_blocked;
         let note = t.note.clone().filter(|(_, _, at)| now_ms().saturating_sub(*at) <= 6_000);
@@ -626,7 +626,7 @@ impl Parsec {
             let menu = if is_tp { Popup::TpUnit } else { Popup::SlUnit };
             let rewrite = leg.valid.then(|| (num::px(leg.trigger, szd), pct_text(leg.pct)));
             let hint = if leg.valid {
-                let color = if leg.pnl >= 0 { BID } else { ASK };
+                let color = if leg.pnl >= 0 { pal().bid } else { pal().ask };
                 let verb = if leg.pnl >= 0 { "gain" } else { "loss" };
                 let (px_s, pct_s, move_s, pnl_s) = (num::px(leg.trigger, szd), num::pct(leg.pct, 2), num::pct(leg.px_pct, 2), num::usd(leg.pnl.abs()));
                 let text = if leverage > 1 {
@@ -636,9 +636,9 @@ impl Parsec {
                 };
                 txt(text, color)
             } else if leg.present && !leg.error.is_empty() {
-                txt(leg.error, ASK)
+                txt(leg.error, pal().ask)
             } else {
-                txt(if is_tp { "Leave empty for no take profit." } else { "Leave empty for no stop loss." }, MUTED)
+                txt(if is_tp { "Leave empty for no take profit." } else { "Leave empty for no stop loss." }, pal().muted)
             };
             let options = [("price", false), ("%", true)].map(|(label, pct)| {
                 let (input, rewrite) = (input.clone(), rewrite.clone());
@@ -670,7 +670,7 @@ impl Parsec {
                                 .child(dropdown(SharedString::from(format!("unit-{is_tp}")), if pct_unit { "%" } else { "price" }, 80.).on_click(cx.listener(move |this, _, w, cx| this.toggle(menu, w, cx))))
                                 .when(open == Some(menu), |d| d.child(popup(div().on_mouse_down_out(Self::dismiss(cx)).children(options)))),
                         )
-                        .child(txt(if is_tp { "Take profit" } else { "Stop loss" }, TEXT).w(px(label_w))),
+                        .child(txt(if is_tp { "Take profit" } else { "Stop loss" }, pal().text).w(px(label_w))),
                 )
                 .child(hint.h(px(18.)).text_size(px(12.)).truncate())
         };
@@ -683,30 +683,30 @@ impl Parsec {
         let summary = {
             let usdc = |v: i64| format!("{} USDC", num::usd(v));
             let mut rows = vec![
-                kv("Order value", usdc(order_value), TEXT).into_any_element(),
-                kv("Margin required", usdc(margin_required), TEXT).into_any_element(),
-                kv("Est. fill price", fill_text, if have_fill_model { TEXT } else { MUTED }).into_any_element(),
-                kv("Est. slippage", slip_text, if have_fill_model { TEXT } else { MUTED }).into_any_element(),
+                kv("Order value", usdc(order_value), pal().text).into_any_element(),
+                kv("Margin required", usdc(margin_required), pal().text).into_any_element(),
+                kv("Est. fill price", fill_text, if have_fill_model { pal().text } else { pal().muted }).into_any_element(),
+                kv("Est. slippage", slip_text, if have_fill_model { pal().text } else { pal().muted }).into_any_element(),
             ];
             if t.market && have_price {
-                rows.push(kv(format!("Worst price ({:.1}%)", SLIPPAGE_BPS as f64 / 100.), num::px(signed_px, szd), TEXT).into_any_element());
+                rows.push(kv(format!("Worst price ({:.1}%)", SLIPPAGE_BPS as f64 / 100.), num::px(signed_px, szd), pal().text).into_any_element());
             }
             let fee_label = format!("Est. fee ({})", if fee_taker { "taker" } else { "maker" });
             rows.push(if fee_ready {
-                kv(fee_label, format!("{} USDC", num::usd_fine(est_fee)), if est_fee <= 0 { BID } else { TEXT }).into_any_element()
+                kv(fee_label, format!("{} USDC", num::usd_fine(est_fee)), if est_fee <= 0 { pal().bid } else { pal().text }).into_any_element()
             } else {
-                kv(fee_label, if signed_in { "loading..." } else { "--" }, MUTED).into_any_element()
+                kv(fee_label, if signed_in { "loading..." } else { "--" }, pal().muted).into_any_element()
             });
             rows.push(if account {
-                kv("Available margin", usdc(available_margin), if available_margin > 0 { TEXT } else { WARN }).into_any_element()
+                kv("Available margin", usdc(available_margin), if available_margin > 0 { pal().text } else { pal().warn }).into_any_element()
             } else {
-                kv("Available margin", if signed_in { "loading..." } else { "--" }, MUTED).into_any_element()
+                kv("Available margin", if signed_in { "loading..." } else { "--" }, pal().muted).into_any_element()
             });
             if account && m.positions().next().is_some() {
                 rows.push(
                     div()
                         .id("cash")
-                        .child(kv("USDC (cash)", usdc(m.cash_collateral(available_margin)), MUTED))
+                        .child(kv("USDC (cash)", usdc(m.cash_collateral(available_margin)), pal().muted))
                         .tooltip(tip("Available margin with open P&L stripped out: what would still be\nfree to trade if every open position were marked back to its entry.\nThe line above is what the venue will let an order through on; this\none is the money that is really in the account."))
                         .into_any_element(),
                 );
@@ -719,13 +719,13 @@ impl Parsec {
                     usdc(if available_mark > 0 { notional(available_mark, max_qty) } else { 0 }),
                     if includes_close { "\nIncludes closing the open position: this size flattens it\nand opens the other way with the margin that frees up." } else { "" }
                 );
-                rows.push(div().id("max").child(kv(label, format!("{} {coin}", num::qty(max_qty, szd)), TEXT)).tooltip(tip(tooltip)).into_any_element());
+                rows.push(div().id("max").child(kv(label, format!("{} {coin}", num::qty(max_qty, szd)), pal().text)).tooltip(tip(tooltip)).into_any_element());
             }
             rows.push(
                 kv(
                     if liq_estimate { "Est. liquidation" } else { "Liquidation price" },
                     if liq_px > 0 { num::px(liq_px, szd) } else { "--".into() },
-                    if liq_px > 0 { WARN } else { MUTED },
+                    if liq_px > 0 { pal().warn } else { pal().muted },
                 )
                 .into_any_element(),
             );
@@ -733,7 +733,7 @@ impl Parsec {
         };
         let mut warnings = Vec::new();
         if !fill_warning.is_empty() {
-            warnings.push(txt(fill_warning, WARN).whitespace_normal());
+            warnings.push(txt(fill_warning, pal().warn).whitespace_normal());
         }
         if sl_leg.valid && stop_beyond_liquidation(sl_leg.trigger, liq_px, resulting) {
             warnings.push(
@@ -744,7 +744,7 @@ impl Parsec {
                         if liq_estimate { "estimated " } else { "" },
                         num::px(liq_px, szd)
                     ),
-                    WARN,
+                    pal().warn,
                 )
                 .whitespace_normal(),
             );
@@ -752,7 +752,7 @@ impl Parsec {
 
         let submit_coin = coin.clone();
         let status = match (&note, blocked.is_empty()) {
-            (Some((text, error, _)), _) => txt(text.clone(), if *error { ASK } else { BID }),
+            (Some((text, error, _)), _) => txt(text.clone(), if *error { pal().ask } else { pal().bid }),
             (None, false) => txt(blocked, blocked_color),
             (None, true) => div(),
         };
@@ -768,13 +768,13 @@ impl Parsec {
             .flex_col()
             .gap_2()
             .child(pair(
-                segment("cross", "Cross", t.cross, SEGMENT_ON, TEXT, !only_isolated).when(!only_isolated, |s| {
+                segment("cross", "Cross", t.cross, pal().selected, pal().text, !only_isolated).when(!only_isolated, |s| {
                     s.on_click(cx.listener(|this, _, _, cx| {
                         this.ticket.set_margin_mode(true, &this.m);
                         cx.notify();
                     }))
                 }),
-                segment("isolated", "Isolated", !t.cross, SEGMENT_ON, TEXT, !only_isolated).when(!only_isolated, |s| {
+                segment("isolated", "Isolated", !t.cross, pal().selected, pal().text, !only_isolated).when(!only_isolated, |s| {
                     s.on_click(cx.listener(|this, _, _, cx| {
                         this.ticket.set_margin_mode(false, &this.m);
                         cx.notify();
@@ -782,21 +782,21 @@ impl Parsec {
                 }),
             ))
             .child(pair(
-                segment("limit", "Limit", !t.market, SEGMENT_ON, TEXT, true).on_click(cx.listener(|this, _, _, cx| {
+                segment("limit", "Limit", !t.market, pal().selected, pal().text, true).on_click(cx.listener(|this, _, _, cx| {
                     this.ticket.market = false;
                     cx.notify();
                 })),
-                segment("market", "Market", t.market, SEGMENT_ON, TEXT, true).on_click(cx.listener(|this, _, _, cx| {
+                segment("market", "Market", t.market, pal().selected, pal().text, true).on_click(cx.listener(|this, _, _, cx| {
                     this.ticket.market = true;
                     cx.notify();
                 })),
             ))
             .child(pair(
-                segment("buy", "Buy / Long", is_buy, BID, BG, true).on_click(cx.listener(|this, _, _, cx| {
+                segment("buy", "Buy / Long", is_buy, pal().bid, pal().on_fill, true).on_click(cx.listener(|this, _, _, cx| {
                     this.ticket.is_buy = true;
                     cx.notify();
                 })),
-                segment("sell", "Sell / Short", !is_buy, ASK, BG, true).on_click(cx.listener(|this, _, _, cx| {
+                segment("sell", "Sell / Short", !is_buy, pal().ask, pal().on_fill, true).on_click(cx.listener(|this, _, _, cx| {
                     this.ticket.is_buy = false;
                     cx.notify();
                 })),
@@ -816,7 +816,7 @@ impl Parsec {
                             cx.notify();
                         }))
                     }))
-                    .child(txt("Price", TEXT).w(px(label_w))),
+                    .child(txt("Price", pal().text).w(px(label_w))),
             )
             .child(
                 div()
@@ -837,7 +837,7 @@ impl Parsec {
                                 }))))
                             }),
                     )
-                    .child(txt("Size", TEXT).w(px(label_w))),
+                    .child(txt("Size", pal().text).w(px(label_w))),
             )
             .child(
                 div()
@@ -851,7 +851,7 @@ impl Parsec {
                             this.drag_to(e.position, window.viewport_size(), cx);
                         }),
                     ))
-                    .child(txt("% of max", TEXT).w(px(label_w))),
+                    .child(txt("% of max", pal().text).w(px(label_w))),
             )
             .child(
                 div()
@@ -892,7 +892,7 @@ impl Parsec {
                             }),
                         ),
                     )
-                    .child(txt("Leverage", TEXT).w(px(label_w))),
+                    .child(txt("Leverage", pal().text).w(px(label_w))),
             )
             .child(
                 div()
@@ -904,18 +904,18 @@ impl Parsec {
                     .items_center()
                     .justify_center()
                     .rounded(px(4.))
-                    .bg(if is_buy { BID } else { ASK })
-                    .text_color(BG)
+                    .bg(if is_buy { pal().bid } else { pal().ask })
+                    .text_color(pal().on_fill)
                     .child(if is_buy { "Buy / Long" } else { "Sell / Short" })
                     .when(submit_blocked, |d| d.opacity(0.45))
                     .when(!submit_blocked, |d| {
-                        d.cursor_pointer().hover(|s| s.border_1().border_color(TEXT.opacity(0.6))).on_click(cx.listener(move |this, _, _, cx| {
+                        d.cursor_pointer().hover(|s| s.border_1().border_color(pal().text.opacity(0.6))).on_click(cx.listener(move |this, _, _, cx| {
                             this.submit_order(submission, &submit_coin, cx);
                         }))
                     }),
             )
             .child(div().h(px(38.)).flex_none().overflow_hidden().text_size(px(13.)).child(status.whitespace_normal()))
-            .child(div().h(px(1.)).flex_none().bg(BORDER))
+            .child(div().h(px(1.)).flex_none().bg(pal().border))
             .child(div().flex().flex_col().children(summary))
             .children(warnings)
             .into_any_element()

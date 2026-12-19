@@ -1,3 +1,4 @@
+use super::theme::Appearance;
 use crate::model::INTERVALS;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -40,6 +41,20 @@ pub struct Saved {
     pub sizes: Sizes,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub appearance: Appearance,
+}
+
+pub fn prefs_path() -> PathBuf {
+    crate::venue::default_keystore_path(true).with_file_name("settings.json")
+}
+
+pub fn load_prefs(path: &Path) -> Prefs {
+    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
 pub fn path(mainnet: bool) -> PathBuf {
     crate::venue::default_keystore_path(mainnet).with_file_name(if mainnet { "layout-mainnet.json" } else { "layout-testnet.json" })
 }
@@ -56,7 +71,7 @@ pub fn load(path: &Path) -> Option<Saved> {
     Some(saved)
 }
 
-pub fn save(path: &Path, saved: &Saved) -> std::io::Result<()> {
+pub fn save(path: &Path, saved: &impl Serialize) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;

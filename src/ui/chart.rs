@@ -682,7 +682,7 @@ fn shape(window: &mut Window, text: &str, color: Hsla) -> ShapedLine {
 }
 
 fn width_of(window: &mut Window, text: &str) -> f32 {
-    f32::from(shape(window, text, TEXT.into()).width)
+    f32::from(shape(window, text, pal().text.into()).width)
 }
 
 fn draw(window: &mut Window, cx: &mut App, text: &str, x: f32, y: f32, color: Hsla) -> f32 {
@@ -850,8 +850,8 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
     let major = tticks.iter().map(|t| t.weight).fold(Weight::Minor, |a, b| if b > a { b } else { a });
 
     let plot = Bounds::from_corners(point(px(x0), px(y0)), point(px(x1), px(y1)));
-    let grid: Hsla = GRID.into();
-    let (bull, bear): (Hsla, Hsla) = (BID.into(), ASK.into());
+    let grid: Hsla = pal().grid.into();
+    let (bull, bear): (Hsla, Hsla) = (pal().bid.into(), pal().ask.into());
     let body_w = body_width(spacing);
     let half_w = body_w * 0.5;
     let volume = s.volume;
@@ -871,7 +871,7 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
                 for (i, c) in candles.iter().enumerate().take(i1 + 1).skip(i0) {
                     let h = (band * (to_f(c.v) / max_vol) as f32).max(1.);
                     let left = (x_of(i as f64) - half_w).round();
-                    rect(window, left, y1 - h, left + body_w, y1, hsla(if c.c >= c.o { BID } else { ASK }, 0.42));
+                    rect(window, left, y1 - h, left + body_w, y1, hsla(if c.c >= c.o { pal().bid } else { pal().ask }, 0.42));
                 }
             }
         }
@@ -926,13 +926,13 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
         if left < x0 || left + w > x1 {
             continue;
         }
-        let color = if t.weight >= major && major != Weight::Minor { AXIS_MAJOR } else { MUTED };
+        let color = if t.weight >= major && major != Weight::Minor { pal().axis } else { pal().muted };
         draw(window, cx, &t.label, left.round(), y1 + 4., color.into());
     }
 
     if newest.c > 0 {
         let y = y_of(to_f(newest.c));
-        let tint = if newest.c >= newest.o { BID } else { ASK };
+        let tint = if newest.c >= newest.o { pal().bid } else { pal().ask };
         if y >= y0 && y <= y1 {
             window.with_content_mask(Some(ContentMask { bounds: plot }), |window| dashed_h(window, x0, x1, y, hsla(tint, 0.8), 1., 2., 2.));
         }
@@ -947,7 +947,7 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
                 let countdown = if left >= 3600 { format!("{}:{:02}:{:02}", left / 3600, left % 3600 / 60, left % 60) } else { format!("{}:{:02}", left / 60, left % 60) };
                 let cy = tag_y + tag_half * 2. + 2.;
                 if cy + tag_half < y1 {
-                    gutter_tag(window, cx, x1, x1 + gutter, cy, &countdown, CHIP.into(), tint.into(), 0);
+                    gutter_tag(window, cx, x1, x1 + gutter, cy, &countdown, pal().chip.into(), tint.into(), 0);
                     taken.push((cy, tag_half));
                 }
             }
@@ -957,19 +957,19 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
     if let Some(p) = hover {
         let (mx, my) = (f32::from(p.x), f32::from(p.y));
         let cx_ = hover_index.map_or(mx, |i| x_of(i as f64));
-        let cross = hsla(rgb(0x969BA4), 0.86);
+        let cross = hsla(pal().crosshair, 0.86);
         window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
             dashed_v(window, y0, y1, cx_, cross, 6., 6.);
             dashed_h(window, x0, x1, my, cross, 1., 6., 6.);
         });
         let price = to_i(frac_price((y1 - my) as f64 / plot_h as f64, lo, hi, log));
-        gutter_tag(window, cx, x1, x1 + gutter, my, &num::px(price, f.szd), CHIP.into(), TEXT.into(), 0);
+        gutter_tag(window, cx, x1, x1 + gutter, my, &num::px(price, f.szd), pal().chip.into(), pal().text.into(), 0);
         if let Some(i) = hover_index {
             let stamp = bar_time(candles[i].open_ms, f.interval_ms);
             let w = width_of(window, &stamp);
             let bx = (cx_ - w * 0.5 - 6.).max(x0).min(x1 - w - 12.);
-            round_rect(window, bx, y1 + 1., bx + w + 12., y1 + strip, 2., CHIP.into());
-            draw(window, cx, &stamp, bx + 6., y1 + 4., TEXT.into());
+            round_rect(window, bx, y1 + 1., bx + w + 12., y1 + strip, 2., pal().chip.into());
+            draw(window, cx, &stamp, bx + 6., y1 + 4., pal().text.into());
         }
     }
 
@@ -979,7 +979,7 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
         let (ay, by) = (y_of(to_f(m.from_price)), y_of(to_f(m.to_price)));
         let (lx, rx, ty, bottom) = (ax.min(bx), ax.max(bx), ay.min(by), ay.max(by));
         if rx - lx >= 2. || bottom - ty >= 2. {
-            let line = hsla(rgb(0x5C7AA8), 1.);
+            let line: Hsla = pal().measure.into();
             let tick = SCALE / 10i64.pow(max_dp as u32);
             let delta = m.to_price - m.from_price;
             let bars = m.to_index - m.from_index;
@@ -1000,8 +1000,8 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
             }
             box_y = box_y.max(y0 + 2.).min((y1 - box_h - 2.).max(y0 + 2.));
             window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
-                rect(window, lx, ty, rx, bottom, hsla(ACCENT, 0.13));
-                window.paint_quad(outline(Bounds::from_corners(point(px(lx), px(ty)), point(px(rx), px(bottom))), hsla(ACCENT, 0.47), BorderStyle::Solid));
+                rect(window, lx, ty, rx, bottom, hsla(pal().accent, 0.13));
+                window.paint_quad(outline(Bounds::from_corners(point(px(lx), px(ty)), point(px(rx), px(bottom))), hsla(pal().accent, 0.47), BorderStyle::Solid));
                 arrow_line(window, ((lx + rx) * 0.5, ay), ((lx + rx) * 0.5, by), line);
                 arrow_line(window, (ax, (ty + bottom) * 0.5), (bx, (ty + bottom) * 0.5), line);
                 round_rect(window, box_x, box_y, box_x + box_w, box_y + box_h, 5., line);
@@ -1024,7 +1024,7 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
     }
     let mut lx = x0 + 10.;
     for (key, value) in ["O", "H", "L", "C"].iter().zip(&values) {
-        lx += draw(window, cx, key, lx, ly2, MUTED.into()) + 4.;
+        lx += draw(window, cx, key, lx, ly2, pal().muted.into()) + 4.;
         draw(window, cx, value, lx, ly2, tint);
         lx += value_w + 10.;
     }
@@ -1038,7 +1038,7 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
         lx += width_of(window, "+00.00%").max(width_of(window, &text)) + 12.;
     }
     if lx < x1 - 90. {
-        let w = draw(window, cx, "V", lx, ly2, MUTED.into());
+        let w = draw(window, cx, "V", lx, ly2, pal().muted.into());
         draw(window, cx, &compact(to_f(k.v)), lx + w + 4., ly2, tint);
     }
 
@@ -1047,7 +1047,7 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
         if y < y0 + 2. || y > y1 - 2. || !free(&taken, y, tag_half) {
             continue;
         }
-        draw(window, cx, &num::fixed(*v, pdecimals, false), x1 + 8., (y - LINE_H * 0.5).round(), MUTED.into());
+        draw(window, cx, &num::fixed(*v, pdecimals, false), x1 + 8., (y - LINE_H * 0.5).round(), pal().muted.into());
     }
 }
 
@@ -1135,16 +1135,16 @@ impl Parsec {
     fn chart_levels(&self, coin: &str, szd: u8) -> Vec<ChartLevel> {
         let mut levels = Vec::new();
         if let Some(p) = self.m.position(coin) {
-            levels.push(ChartLevel { price: p.entry_px, label: format!("{} {}", if p.szi < 0 { "SHORT" } else { "LONG" }, num::qty(p.szi.abs(), szd)), color: TEXT, thickness: 1., rank: 2 });
+            levels.push(ChartLevel { price: p.entry_px, label: format!("{} {}", if p.szi < 0 { "SHORT" } else { "LONG" }, num::qty(p.szi.abs(), szd)), color: pal().text, thickness: 1., rank: 2 });
             let (liq, estimate) = self.m.liquidation(p);
-            levels.push(ChartLevel { price: liq, label: (if estimate { "LIQ EST" } else { "LIQ" }).into(), color: ASK, thickness: 2., rank: 3 });
+            levels.push(ChartLevel { price: liq, label: (if estimate { "LIQ EST" } else { "LIQ" }).into(), color: pal().ask, thickness: 2., rank: 3 });
         }
         for o in self.m.open_orders.iter().filter(|o| o.coin == coin) {
             let (name, color) = match (o.is_trigger, o.is_tp(), o.is_buy()) {
-                (true, true, _) => ("TP", BID),
-                (true, false, _) => ("SL", WARN),
-                (false, _, true) => ("BUY", BID),
-                (false, _, false) => ("SELL", ASK),
+                (true, true, _) => ("TP", pal().bid),
+                (true, false, _) => ("SL", pal().warn),
+                (false, _, true) => ("BUY", pal().bid),
+                (false, _, false) => ("SELL", pal().ask),
             };
             let label = if o.sz > 0 { format!("{name} {}", num::qty(o.sz, szd)) } else { name.to_string() };
             levels.push(ChartLevel { price: if o.is_trigger { o.trigger_px } else { o.limit_px }, label, color, thickness: 1., rank: 4 });
@@ -1169,8 +1169,8 @@ impl Parsec {
                 .items_center()
                 .rounded(px(3.))
                 .cursor_pointer()
-                .text_color(if on { ACCENT } else { MUTED })
-                .hover(|s| s.bg(RAISED).text_color(if on { ACCENT } else { TEXT }))
+                .text_color(if on { pal().accent } else { pal().muted })
+                .hover(|s| s.bg(pal().raised).text_color(if on { pal().accent } else { pal().text }))
                 .child(id)
         };
         let can_add = self.panes.len() < MAX_PANES && !self.m.universe.is_empty();
@@ -1182,7 +1182,7 @@ impl Parsec {
             .h(px(30.))
             .px_2()
             .border_b_1()
-            .border_color(BORDER)
+            .border_color(pal().border)
             .children(INTERVAL_LABELS.iter().enumerate().map(|(i, label)| {
                 div()
                     .id(("interval", i))
@@ -1192,8 +1192,8 @@ impl Parsec {
                     .items_center()
                     .rounded(px(3.))
                     .cursor_pointer()
-                    .text_color(if i == interval { ACCENT } else { MUTED })
-                    .hover(|s| s.bg(RAISED))
+                    .text_color(if i == interval { pal().accent } else { pal().muted })
+                    .hover(|s| s.bg(pal().raised))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let k = this.active();
                         this.panes[k].interval = i;
@@ -1221,9 +1221,9 @@ impl Parsec {
                     .flex()
                     .items_center()
                     .rounded(px(3.))
-                    .text_color(if can_add { MUTED } else { BORDER })
+                    .text_color(if can_add { pal().muted } else { pal().faint })
                     .when(can_add, |d| {
-                        d.cursor_pointer().hover(|s| s.bg(RAISED).text_color(TEXT)).on_click(cx.listener(|this, _, _, cx| {
+                        d.cursor_pointer().hover(|s| s.bg(pal().raised).text_color(pal().text)).on_click(cx.listener(|this, _, _, cx| {
                             this.add_pane();
                             cx.notify();
                         }))
@@ -1259,7 +1259,7 @@ impl Parsec {
             .flex()
             .flex_col()
             .gap(px(1.))
-            .bg(BORDER)
+            .bg(pal().canvas)
             .child(canvas(move |bounds, _, _| probe.set(bounds), |_, _, _, _| {}).absolute().size_full())
             .child(if two_rows { top.flex_none().h(relative(rows)) } else { top.flex_1() })
             .when(two_rows, |d| d.child(row(second).flex_1()))
@@ -1293,8 +1293,8 @@ impl Parsec {
                 .rounded(px(3.))
                 .occlude()
                 .cursor_pointer()
-                .text_color(MUTED)
-                .hover(|s| s.bg(RAISED).text_color(TEXT))
+                .text_color(pal().muted)
+                .hover(|s| s.bg(pal().raised).text_color(pal().text))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.close_pane(k);
                     cx.notify();
@@ -1315,7 +1315,7 @@ impl Parsec {
                 .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
-                .map(|d| if on { d.bg(TEXT).border_color(TEXT).text_color(BG) } else { d.border_color(BORDER).text_color(MUTED).hover(|s| s.border_color(MUTED).text_color(TEXT)) })
+                .map(|d| if on { d.bg(pal().text).border_color(pal().text).text_color(pal().bg) } else { d.border_color(pal().border).text_color(pal().muted).hover(|s| s.border_color(pal().muted).text_color(pal().text)) })
                 .tooltip(tip(tooltip))
                 .child(label)
         };
@@ -1345,7 +1345,7 @@ impl Parsec {
             .gap_2()
             .occlude()
             .child(picker)
-            .child(div().w(px(28.)).child(txt(INTERVAL_LABELS[interval], MUTED)))
+            .child(div().w(px(28.)).child(txt(INTERVAL_LABELS[interval], pal().muted)))
             .children(close);
         div()
             .id(("pane", k))
@@ -1353,7 +1353,7 @@ impl Parsec {
             .min_w_0()
             .min_h_0()
             .relative()
-            .bg(BG)
+            .bg(pal().bg)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -1366,12 +1366,12 @@ impl Parsec {
             .child(body)
             .child(header)
             .child(scale)
-            .when(n > 1 && k == self.active(), |d| d.child(div().absolute().inset_0().border_1().border_color(hsla(ACCENT, 0.8))))
+            .when(n > 1 && k == self.active(), |d| d.child(div().absolute().inset_0().border_1().border_color(hsla(pal().accent, 0.8))))
             .into_any_element()
     }
 
     fn chart_body(&mut self, k: usize, cx: &mut Context<Self>) -> AnyElement {
-        let message = |text: String| div().pt(px(40.)).px_3().child(txt(text, MUTED)).into_any_element();
+        let message = |text: String| div().pt(px(40.)).px_3().child(txt(text, pal().muted)).into_any_element();
         let coin = self.pane_coin(k);
         let interval = self.panes[k].interval;
         let Some(market) = self.m.markets.get(&coin).filter(|_| !coin.is_empty()) else {

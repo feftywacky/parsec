@@ -300,7 +300,7 @@ impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let focused = self.focus.is_focused(window);
-        let (shown, color) = if self.text.is_empty() { (self.placeholder.to_string(), MUTED) } else { (self.shown(), TEXT) };
+        let (shown, color) = if self.text.is_empty() { (self.placeholder.to_string(), pal().muted) } else { (self.shown(), pal().text) };
         let selection = self.selection.clone();
         div()
             .key_context("TextInput")
@@ -334,9 +334,9 @@ impl Render for TextInput {
             .flex()
             .items_center()
             .rounded(px(3.))
-            .bg(if self.disabled { BG } else { RAISED })
+            .bg(if self.disabled { pal().bg } else { pal().raised })
             .border_1()
-            .border_color(if focused { ACCENT } else { BORDER })
+            .border_color(if focused { pal().accent } else { pal().border })
             .overflow_hidden()
             .child(
                 canvas(
@@ -355,12 +355,12 @@ impl Render for TextInput {
                             (input.x_for(selection.start), input.x_for(selection.end), input.text.is_empty())
                         };
                         if focused && !empty && start != end {
-                            window.paint_quad(fill(Bounds::from_corners(point(bounds.left() + start, bounds.top()), point(bounds.left() + end, bounds.bottom())), ACCENT.opacity(0.3)));
+                            window.paint_quad(fill(Bounds::from_corners(point(bounds.left() + start, bounds.top()), point(bounds.left() + end, bounds.bottom())), pal().accent.opacity(0.3)));
                         }
                         let _ = line.paint(bounds.origin, bounds.size.height, TextAlign::Left, None, window, cx);
                         if focused {
                             let x = if empty { px(0.) } else { end };
-                            window.paint_quad(fill(Bounds::new(point(bounds.left() + x, bounds.top() + px(2.)), size(px(1.), bounds.size.height - px(4.))), TEXT));
+                            window.paint_quad(fill(Bounds::new(point(bounds.left() + x, bounds.top() + px(2.)), size(px(1.), bounds.size.height - px(4.))), pal().text));
                         }
                     },
                 )

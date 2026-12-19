@@ -78,29 +78,29 @@ fn order_size(o: &Order, szd: u8) -> String {
 
 fn trigger_condition(o: &Order, szd: u8) -> (String, Rgba) {
     if !o.is_trigger || o.trigger_px <= 0 {
-        return ("--".into(), MUTED);
+        return ("--".into(), pal().muted);
     }
     let above = !o.is_tp() == o.is_buy();
-    (format!("Price {} {}", if above { "above" } else { "below" }, num::px(o.trigger_px, szd)), if o.is_tp() { BID } else { WARN })
+    (format!("Price {} {}", if above { "above" } else { "below" }, num::px(o.trigger_px, szd)), if o.is_tp() { pal().bid } else { pal().warn })
 }
 
 fn order_price(o: &Order, szd: u8) -> (String, Rgba) {
     if o.is_trigger && o.is_market_trigger() {
-        ("Market".into(), MUTED)
+        ("Market".into(), pal().muted)
     } else if o.limit_px > 0 {
-        (num::px(o.limit_px, szd), TEXT)
+        (num::px(o.limit_px, szd), pal().text)
     } else {
-        ("--".into(), MUTED)
+        ("--".into(), pal().muted)
     }
 }
 
 fn fill_direction(f: &Fill) -> (&str, Rgba) {
     let name = if f.dir.starts_with("Liquidated") || f.dir.starts_with("Auto-Deleveraged") { "Liquidated" } else { f.dir.as_str() };
     let color = match name {
-        "Close Long" | "Close Short" => TEXT,
-        "Liquidated" => WARN,
-        "Open Long" | "Short > Long" => BID,
-        "Open Short" | "Long > Short" => ASK,
+        "Close Long" | "Close Short" => pal().text,
+        "Liquidated" => pal().warn,
+        "Open Long" | "Short > Long" => pal().bid,
+        "Open Short" | "Long > Short" => pal().ask,
         _ => signed(if f.side == "B" { 1 } else { -1 }),
     };
     (if name.is_empty() { if f.side == "B" { "Buy" } else { "Sell" } } else { name }, color)
@@ -111,13 +111,13 @@ fn cell(text: impl Into<SharedString>, color: Rgba, width: f32) -> AnyElement {
 }
 
 fn dash(width: f32) -> AnyElement {
-    cell("--", MUTED, width)
+    cell("--", pal().muted, width)
 }
 
 const SIDE_BAR: f32 = 3.;
 
 fn market_cell(p: &Position, width: f32) -> AnyElement {
-    let side = if p.szi > 0 { BID } else { ASK };
+    let side = if p.szi > 0 { pal().bid } else { pal().ask };
     div()
         .w(px(width))
         .h_full()
@@ -129,12 +129,12 @@ fn market_cell(p: &Position, width: f32) -> AnyElement {
         .child(div().w(px(SIDE_BAR)).h_full().bg(side))
         .child(div().text_color(side).font_weight(FontWeight::SEMIBOLD).child(p.coin.clone()))
         .child(txt(format!("{}x", p.leverage.value), side))
-        .child(txt(if p.leverage.is_cross() { "cross" } else { "isolated" }, MUTED))
+        .child(txt(if p.leverage.is_cross() { "cross" } else { "isolated" }, pal().muted))
         .into_any_element()
 }
 
 fn row(cells: Vec<AnyElement>) -> Div {
-    div().flex().items_center().h(px(22.)).gap_2().border_b_1().border_color(BORDER.opacity(0.5)).children(cells)
+    div().flex().items_center().h(px(22.)).gap_2().border_b_1().border_color(pal().border.opacity(0.5)).children(cells)
 }
 
 fn header(cols: &[(&'static str, f32)]) -> Div {
@@ -144,13 +144,13 @@ fn header(cols: &[(&'static str, f32)]) -> Div {
         .gap_2()
         .items_center()
         .border_b_1()
-        .border_color(BORDER)
-        .text_color(MUTED)
-        .children(cols.iter().map(|(name, width)| cell(*name, MUTED, *width)))
+        .border_color(pal().border)
+        .text_color(pal().muted)
+        .children(cols.iter().map(|(name, width)| cell(*name, pal().muted, *width)))
 }
 
 fn empty(text: &'static str) -> AnyElement {
-    txt(text, MUTED).into_any_element()
+    txt(text, pal().muted).into_any_element()
 }
 
 fn sig_fig_step(px: i64, figures: i32) -> i64 {
@@ -185,16 +185,16 @@ fn step_label(step: i64) -> String {
 
 impl Parsec {
     pub fn instrument_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let strip = div().flex().flex_none().items_center().h(px(52.)).px_3().gap(px(28.)).border_b_1().border_color(BORDER);
+        let strip = div().flex().flex_none().items_center().h(px(52.)).px_3().gap(px(28.)).bg(pal().bg).border_1().border_color(pal().canvas);
         if self.m.universe.is_empty() {
-            return strip.child(txt("loading markets...", MUTED));
+            return strip.child(txt("loading markets...", pal().muted));
         }
         let coin = self.m.coin.clone();
         let picker = div()
             .child(dropdown("coin", coin.clone(), 150.).on_click(cx.listener(|this, _, window, cx| this.toggle(Popup::Coin, window, cx))))
             .when(self.open == Some(Popup::Coin), |d| d.child(self.coin_popup(None, cx)));
         let Some(market) = self.m.market().filter(|m| m.ctx_clock.age_ms().is_some()) else {
-            return strip.child(picker).child(txt("waiting for market data...", MUTED));
+            return strip.child(picker).child(txt("waiting for market data...", pal().muted));
         };
         let ctx = market.ctx;
         let szd = self.m.sz_decimals(&coin);
@@ -207,7 +207,7 @@ impl Parsec {
         let sample_w = text_width(window, &sample, 14.);
         let metric = |label: &'static str, widest: &str, value: String, color: Rgba| {
             let width = text_width(window, label, 14.).max(text_width(window, widest, 14.).max(sample_w));
-            div().flex().flex_col().child(txt(label, MUTED)).child(slot(value, color, width, false))
+            div().flex().flex_col().child(txt(label, pal().muted)).child(slot(value, color, width, false))
         };
         let change = if ctx.prev_day_px > 0 { num::change(ctx.prev_day_px, ctx.mark_px) } else { 0 };
         let funding_s = seconds_to_funding(now_ms());
@@ -217,20 +217,20 @@ impl Parsec {
                 div()
                     .id("mark")
                     .text_size(px(20.))
-                    .child(slot(price, TEXT, price_w, false))
+                    .child(slot(price, pal().text, price_w, false))
                     .tooltip(tip("Mark price: what margin, P&L and liquidations are measured against.")),
             )
-            .child(metric("Oracle", "", num::px(ctx.oracle_px, szd), TEXT))
-            .child(metric("24h Change", "-000.00%", num::pct(change, 2), if change < 0 { ASK } else { BID }))
-            .child(metric("24h Volume", "$00,000,000,000.00", num::usd(ctx.day_ntl_vlm), TEXT))
-            .child(metric("Open Interest", "$00,000,000,000.00", num::usd(notional(ctx.mark_px, ctx.open_interest)), TEXT))
+            .child(metric("Oracle", "", num::px(ctx.oracle_px, szd), pal().text))
+            .child(metric("24h Change", "-000.00%", num::pct(change, 2), if change < 0 { pal().ask } else { pal().bid }))
+            .child(metric("24h Volume", "$00,000,000,000.00", num::usd(ctx.day_ntl_vlm), pal().text))
+            .child(metric("Open Interest", "$00,000,000,000.00", num::usd(notional(ctx.mark_px, ctx.open_interest)), pal().text))
             .child(
-                div().flex().flex_col().child(txt("Funding / Countdown", MUTED)).child(
+                div().flex().flex_col().child(txt("Funding / Countdown", pal().muted)).child(
                     div()
                         .flex()
                         .gap(px(10.))
-                        .child(slot(num::pct(ctx.funding, 4), if ctx.funding < 0 { ASK } else { BID }, text_width(window, "-0.0000%", 14.), false))
-                        .child(slot(num::clock(funding_s), if funding_s <= 60 { WARN } else { TEXT }, text_width(window, "00:00:00", 14.), false)),
+                        .child(slot(num::pct(ctx.funding, 4), if ctx.funding < 0 { pal().ask } else { pal().bid }, text_width(window, "-0.0000%", 14.), false))
+                        .child(slot(num::clock(funding_s), if funding_s <= 60 { pal().warn } else { pal().text }, text_width(window, "00:00:00", 14.), false)),
                 ),
             )
     }
@@ -255,7 +255,7 @@ impl Parsec {
                 .child(self.coin_search.clone())
                 .child(
                     div().id("coin-list").max_h(px(360.)).overflow_y_scroll().flex().flex_col().children(if items.is_empty() {
-                        vec![txt("No matching markets", MUTED).into_any_element()]
+                        vec![txt("No matching markets", pal().muted).into_any_element()]
                     } else {
                         items
                             .into_iter()
@@ -317,17 +317,17 @@ impl Parsec {
                 .h(px(23.))
                 .px_1()
                 .cursor_pointer()
-                .hover(|s| s.bg(gpui::white().opacity(0.07)))
+                .hover(|s| s.bg(pal().hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.ticket.pick_price(px_v, &this.m, cx);
                     cx.notify();
                 }))
                 .when(sz > 0, |d| {
-                    d.child(div().absolute().right_0().top_0().bottom(px(1.)).w(relative(fraction)).bg(if is_ask { ASK_MUTED } else { BID_MUTED }))
+                    d.child(div().absolute().right_0().top_0().bottom(px(1.)).w(relative(fraction)).bg(if is_ask { pal().ask_soft } else { pal().bid_soft }))
                 })
-                .child(div().flex_1().text_color(if sz <= 0 { MUTED } else if is_ask { ASK } else { BID }).child(num::px(px_v, szd)))
+                .child(div().flex_1().text_color(if sz <= 0 { pal().muted } else if is_ask { pal().ask } else { pal().bid }).child(num::px(px_v, szd)))
                 .child(div().w(relative(0.32)).flex().justify_end().child(if sz > 0 { size } else { String::new() }))
-                .child(div().flex_1().flex().justify_end().text_color(MUTED).child(if sz > 0 { total } else { String::new() }))
+                .child(div().flex_1().flex().justify_end().text_color(pal().muted).child(if sz > 0 { total } else { String::new() }))
         };
         let ask_rows: Vec<_> = (0..rows)
             .rev()
@@ -344,11 +344,11 @@ impl Parsec {
                 .flex()
                 .px_1()
                 .child(div().flex_1().child(num::px(mid, szd)))
-                .child(txt("Spread", MUTED).flex_1())
-                .child(txt(num::px(spread, szd), MUTED).flex_1())
-                .child(div().flex_1().flex().justify_end().text_color(MUTED).child(num::pct(num::change(mid, mid + spread), 3)))
+                .child(txt("Spread", pal().muted).flex_1())
+                .child(txt(num::px(spread, szd), pal().muted).flex_1())
+                .child(div().flex_1().flex().justify_end().text_color(pal().muted).child(num::pct(num::change(mid, mid + spread), 3)))
         } else {
-            div().px_1().child(txt("spread unavailable", MUTED))
+            div().px_1().child(txt("spread unavailable", pal().muted))
         };
         let open = self.open;
         let choices: Vec<(usize, i64)> = {
@@ -404,9 +404,9 @@ impl Parsec {
                 div()
                     .flex()
                     .px_1()
-                    .text_color(MUTED)
+                    .text_color(pal().muted)
                     .border_b_1()
-                    .border_color(BORDER)
+                    .border_color(pal().border)
                     .child(div().flex_1().child("Price"))
                     .child(div().w(relative(0.32)).flex().justify_end().child(format!("Size ({unit})")))
                     .child(div().flex_1().flex().justify_end().child(format!("Total ({unit})"))),
@@ -420,7 +420,7 @@ impl Parsec {
                     .flex_col()
                     .child(canvas(move |b, _, _| ladder.set(b), |_, _, _, _| {}).absolute().size_full())
                     .children(ask_rows)
-                    .child(div().py_1().my_1().border_t_1().border_b_1().border_color(BORDER).child(spread_row))
+                    .child(div().py_1().my_1().border_t_1().border_b_1().border_color(pal().border).child(spread_row))
                     .children(bid_rows),
             )
             .into_any_element()
@@ -449,8 +449,8 @@ impl Parsec {
                             .map(|t| {
                                 row(vec![
                                     cell(num::px(t.px, szd), signed(if t.buy { 1 } else { -1 }), cols[0].1),
-                                    cell(num::qty(t.sz, szd), MUTED, cols[1].1),
-                                    cell(num::time_of_day(t.time), MUTED, cols[2].1),
+                                    cell(num::qty(t.sz, szd), pal().muted, cols[1].1),
+                                    cell(num::time_of_day(t.time), pal().muted, cols[2].1),
                                 ])
                             })
                             .collect()
@@ -522,8 +522,8 @@ impl Parsec {
             .child(stat("Unrealized", num::usd(unrealized), signed(unrealized), slot_w))
             .child(div().id("realized").child(stat("Realized", num::usd_fine(settled), signed(settled), slot_w)).tooltip(tip(realized_tip)))
             .child(stat("of it funding", num::usd_fine(funding), signed(funding), slot_w))
-            .child(stat("Margin used", num::usd(margin), TEXT, slot_w))
-            .child(div().id("cost").child(stat("Cost basis", num::usd(cost), TEXT, slot_w)).tooltip(tip("Entry value over leverage, summed over the open positions: the margin\nHyperliquid counts them as opened with. Unlike margin used it does not\nmove with the mark.")))
+            .child(stat("Margin used", num::usd(margin), pal().text, slot_w))
+            .child(div().id("cost").child(stat("Cost basis", num::usd(cost), pal().text, slot_w)).tooltip(tip("Entry value over leverage, summed over the open positions: the margin\nHyperliquid counts them as opened with. Unlike margin used it does not\nmove with the mark.")))
             .when(!positions.is_empty(), |d| {
                 d.child(button("close-all", "Close All", true).on_click(cx.listener(|this, _, _, cx| {
                     this.panels.confirm_all = true;
@@ -548,8 +548,8 @@ impl Parsec {
         let body = if positions.is_empty() {
             empty("No open positions.")
         } else {
-            let head = div().flex().h(px(22.)).gap_2().items_center().border_b_1().border_color(BORDER).children(cols.iter().enumerate().map(|(i, (name, width, help))| {
-                let c = div().id(*name).w(px(*width)).flex_none().text_color(MUTED).when(i == 0, |d| d.pl(px(SIDE_BAR + 6.))).child(*name);
+            let head = div().flex().h(px(22.)).gap_2().items_center().border_b_1().border_color(pal().border).children(cols.iter().enumerate().map(|(i, (name, width, help))| {
+                let c = div().id(*name).w(px(*width)).flex_none().text_color(pal().muted).when(i == 0, |d| d.pl(px(SIDE_BAR + 6.))).child(*name);
                 match help {
                     Some(text) => c.tooltip(tip(*text)).into_any_element(),
                     None => c.into_any_element(),
@@ -565,7 +565,7 @@ impl Parsec {
             .gap_1()
             .child(summary)
             .child(div().flex_1().min_h_0().child(body))
-            .children(note.map(|(text, error, _)| txt(text, if error { ASK } else { BID })))
+            .children(note.map(|(text, error, _)| txt(text, if error { pal().ask } else { pal().bid })))
             .into_any_element()
     }
 
@@ -597,27 +597,27 @@ impl Parsec {
         let mark_cell = if mark <= 0 {
             dash(w(4))
         } else if live {
-            cell(num::px(mark, szd), TEXT, w(4))
+            cell(num::px(mark, szd), pal().text, w(4))
         } else {
-            div().id("mark-cell").w(px(w(4))).flex_none().text_color(MUTED).child(num::px(mark, szd)).tooltip(tip("From the venue's position value: only the selected instrument has a\nlive mark feed.")).into_any_element()
+            div().id("mark-cell").w(px(w(4))).flex_none().text_color(pal().muted).child(num::px(mark, szd)).tooltip(tip("From the venue's position value: only the selected instrument has a\nlive mark feed.")).into_any_element()
         };
         let liq_cell = if liq > 0 {
-            div().w(px(w(7))).flex_none().flex().gap_1().child(txt(num::px(liq, szd), WARN)).when(estimate, |d| d.child(txt("est", MUTED))).into_any_element()
+            div().w(px(w(7))).flex_none().flex().gap_1().child(txt(num::px(liq, szd), pal().warn)).when(estimate, |d| d.child(txt("est", pal().muted))).into_any_element()
         } else {
-            div().id("liq-cell").w(px(w(7))).flex_none().text_color(MUTED).child("--").tooltip(tip("The venue has not published a liquidation price for this position,\nand there is not enough account state yet to estimate one.")).into_any_element()
+            div().id("liq-cell").w(px(w(7))).flex_none().text_color(pal().muted).child("--").tooltip(tip("The venue has not published a liquidation price for this position,\nand there is not enough account state yet to estimate one.")).into_any_element()
         };
         let (close_coin, tpsl_coin) = (coin.clone(), coin.clone());
         row(vec![
             market_cell(p, w(0)),
             cell(format!("{} {}", num::qty(p.szi, szd), p.coin), signed(p.szi), w(1)),
-            cell(num::usd(p.position_value), TEXT, w(2)),
-            cell(num::px(p.entry_px, szd), TEXT, w(3)),
+            cell(num::usd(p.position_value), pal().text, w(2)),
+            cell(num::px(p.entry_px, szd), pal().text, w(3)),
             mark_cell,
             cell(format!("{} ({})", num::usd(pnl), num::pct(roe_bps * (SCALE / 10_000), 2)), signed(pnl), w(5)),
             realized_cell,
             liq_cell,
-            cell(num::usd(p.margin_used), TEXT, w(8)),
-            cell(num::usd(cost_basis(p)), TEXT, w(9)),
+            cell(num::usd(p.margin_used), pal().text, w(8)),
+            cell(num::usd(cost_basis(p)), pal().text, w(9)),
             cell(num::usd_fine(-p.cum_funding.since_open), signed(-p.cum_funding.since_open), w(10)),
             div()
                 .w(px(w(11)))
@@ -670,15 +670,15 @@ impl Parsec {
                                     let (trigger, trigger_color) = trigger_condition(&o, szd);
                                     let target = o.clone();
                                     row(vec![
-                                        cell(o.coin.clone(), TEXT, cols[0].1),
-                                        cell(o.oid.to_string(), TEXT, cols[1].1),
-                                        cell(order_type(&o), TEXT, cols[2].1),
+                                        cell(o.coin.clone(), pal().text, cols[0].1),
+                                        cell(o.oid.to_string(), pal().text, cols[1].1),
+                                        cell(order_type(&o), pal().text, cols[2].1),
                                         cell(direction(&o), signed(if o.is_buy() { 1 } else { -1 }), cols[3].1),
                                         cell(price, price_color, cols[4].1),
                                         cell(trigger, trigger_color, cols[5].1),
-                                        cell(order_size(&o, szd), TEXT, cols[6].1),
-                                        if o.orig_sz > 0 { cell(num::qty(o.orig_sz, szd), TEXT, cols[7].1) } else { dash(cols[7].1) },
-                                        if o.reduce_only { cell("Yes", TEXT, cols[8].1) } else { dash(cols[8].1) },
+                                        cell(order_size(&o, szd), pal().text, cols[6].1),
+                                        if o.orig_sz > 0 { cell(num::qty(o.orig_sz, szd), pal().text, cols[7].1) } else { dash(cols[7].1) },
+                                        if o.reduce_only { cell("Yes", pal().text, cols[8].1) } else { dash(cols[8].1) },
                                         small_button(SharedString::from(format!("cancel-{}", o.oid)), "Cancel")
                                             .on_click(cx.listener(move |this, _, _, _| this.m.cancel(&target)))
                                             .into_any_element(),
@@ -704,7 +704,7 @@ impl Parsec {
     pub fn balances(&mut self) -> AnyElement {
         let Some(marks) = self.m.marks() else { return empty("No account data yet.") };
         let line = |label: &'static str, value: i64, help: Option<&'static str>| {
-            let d = div().id(label).flex().child(txt(label, MUTED).w(px(230.))).child(slot(num::usd(value), TEXT, 150., true));
+            let d = div().id(label).flex().child(txt(label, pal().muted).w(px(230.))).child(slot(num::usd(value), pal().text, 150., true));
             match help {
                 Some(text) => d.tooltip(tip(text)).into_any_element(),
                 None => d.into_any_element(),
@@ -730,9 +730,9 @@ impl Parsec {
         if available <= 0 && has_positions {
             let cushion = marks.cross_account_value - marks.cross_maintenance;
             lines.push(if cushion > 0 {
-                txt(format!("No free collateral: open positions are using it all. {} above the maintenance requirement.", num::usd(cushion)), MUTED).into_any_element()
+                txt(format!("No free collateral: open positions are using it all. {} above the maintenance requirement.", num::usd(cushion)), pal().muted).into_any_element()
             } else {
-                txt(format!("Equity is {} below the maintenance requirement: the position is at risk of liquidation.", num::usd(-cushion)), ASK).into_any_element()
+                txt(format!("Equity is {} below the maintenance requirement: the position is at risk of liquidation.", num::usd(-cushion)), pal().ask).into_any_element()
             });
         }
         div().flex().flex_col().gap_0p5().children(lines).into_any_element()
@@ -755,8 +755,8 @@ impl Parsec {
                     .flex()
                     .gap(px(22.))
                     .child(stat("Realized", num::usd_fine(realized.pnl), signed(realized.pnl), 110.))
-                    .child(stat("Fees", num::usd_fine(realized.fees), TEXT, 110.))
-                    .child(txt(format!("{} fills", realized.fills), MUTED)),
+                    .child(stat("Fees", num::usd_fine(realized.fees), pal().text, 110.))
+                    .child(txt(format!("{} fills", realized.fills), pal().muted)),
             )
             .child(header(&cols))
             .child(
@@ -772,8 +772,8 @@ impl Parsec {
                                 let (dir, dir_color) = fill_direction(&f);
                                 let closes = f.closed_pnl != 0 || f.dir == "Close Long" || f.dir == "Close Short";
                                 row(vec![
-                                    cell(num::date_time(f.time), TEXT, cols[0].1),
-                                    cell(f.coin.clone(), TEXT, cols[1].1),
+                                    cell(num::date_time(f.time), pal().text, cols[0].1),
+                                    cell(f.coin.clone(), pal().text, cols[1].1),
                                     div()
                                         .id(SharedString::from(format!("dir-{}", f.tid)))
                                         .w(px(cols[2].1))
@@ -782,10 +782,10 @@ impl Parsec {
                                         .child(dir.to_string())
                                         .tooltip(tip(format!("{}  |  order {}  |  trade {}", if f.crossed { "Taker" } else { "Maker" }, f.oid, f.tid)))
                                         .into_any_element(),
-                                    cell(num::px(f.px, szd), TEXT, cols[3].1),
-                                    cell(format!("{} {}", num::qty(f.sz, szd), f.coin), TEXT, cols[4].1),
-                                    cell(num::usd(notional(f.px, f.sz)), TEXT, cols[5].1),
-                                    cell(num::usd_fine(f.fee), TEXT, cols[6].1),
+                                    cell(num::px(f.px, szd), pal().text, cols[3].1),
+                                    cell(format!("{} {}", num::qty(f.sz, szd), f.coin), pal().text, cols[4].1),
+                                    cell(num::usd(notional(f.px, f.sz)), pal().text, cols[5].1),
+                                    cell(num::usd_fine(f.fee), pal().text, cols[6].1),
                                     if closes {
                                         div()
                                             .id(SharedString::from(format!("pnl-{}", f.tid)))
@@ -816,7 +816,7 @@ impl Parsec {
             let seconds = seconds_to_funding(now_ms());
             summary = summary
                 .child(stat("Current rate", num::pct(rate, 4), signed(rate), 70.))
-                .child(stat("Next in", num::clock(seconds), if seconds <= 60 { WARN } else { TEXT }, 70.));
+                .child(stat("Next in", num::clock(seconds), if seconds <= 60 { pal().warn } else { pal().text }, 70.));
         }
         summary = summary.child(stat("Net paid/received", num::usd_fine(net), signed(net), 110.));
         let n = self.m.funding.len();
@@ -840,12 +840,12 @@ impl Parsec {
                                 .map(|f| {
                                     let szd = this.m.sz_decimals(&f.coin);
                                     row(vec![
-                                        cell(num::date_time(f.time), TEXT, cols[0].1),
-                                        cell(f.coin.clone(), TEXT, cols[1].1),
-                                        cell(format!("{} {}", num::qty(f.szi.abs(), szd), f.coin), TEXT, cols[2].1),
+                                        cell(num::date_time(f.time), pal().text, cols[0].1),
+                                        cell(f.coin.clone(), pal().text, cols[1].1),
+                                        cell(format!("{} {}", num::qty(f.szi.abs(), szd), f.coin), pal().text, cols[2].1),
                                         cell(if f.szi >= 0 { "Long" } else { "Short" }, signed(f.szi), cols[3].1),
                                         cell(num::usd_fine(f.usdc), signed(f.usdc), cols[4].1),
-                                        cell(num::pct(f.funding_rate, 4), TEXT, cols[5].1),
+                                        cell(num::pct(f.funding_rate, 4), pal().text, cols[5].1),
                                     ])
                                 })
                                 .collect()
@@ -894,19 +894,19 @@ impl Parsec {
                                     Status::MarginCanceled => "Margin Canceled",
                                 };
                                 let bad = matches!(o.status, Status::Rejected | Status::MarginCanceled);
-                                let status_cell = div().id(("status", k)).w(px(cols[9].1)).flex_none().text_color(if bad { ASK } else { TEXT }).child(status);
+                                let status_cell = div().id(("status", k)).w(px(cols[9].1)).flex_none().text_color(if bad { pal().ask } else { pal().text }).child(status);
                                 row(vec![
-                                    cell(num::date_time(o.timestamp), TEXT, cols[0].1),
-                                    cell(order_type(o), TEXT, cols[1].1),
-                                    cell(o.coin.clone(), TEXT, cols[2].1),
+                                    cell(num::date_time(o.timestamp), pal().text, cols[0].1),
+                                    cell(order_type(o), pal().text, cols[1].1),
+                                    cell(o.coin.clone(), pal().text, cols[2].1),
                                     cell(direction(o), signed(if o.is_buy() { 1 } else { -1 }), cols[3].1),
-                                    if size > 0 { cell(num::qty(size, szd), TEXT, cols[4].1) } else { dash(cols[4].1) },
-                                    if filled > 0 { cell(num::qty(filled, szd), TEXT, cols[5].1) } else { dash(cols[5].1) },
+                                    if size > 0 { cell(num::qty(size, szd), pal().text, cols[4].1) } else { dash(cols[4].1) },
+                                    if filled > 0 { cell(num::qty(filled, szd), pal().text, cols[5].1) } else { dash(cols[5].1) },
                                     cell(price, price_color, cols[6].1),
-                                    if o.reduce_only { cell("Yes", TEXT, cols[7].1) } else { dash(cols[7].1) },
+                                    if o.reduce_only { cell("Yes", pal().text, cols[7].1) } else { dash(cols[7].1) },
                                     cell(trigger, trigger_color, cols[8].1),
                                     if o.err.is_empty() { status_cell.into_any_element() } else { status_cell.tooltip(tip(o.err.clone())).into_any_element() },
-                                    if o.oid != 0 { cell(o.oid.to_string(), TEXT, cols[10].1) } else { dash(cols[10].1) },
+                                    if o.oid != 0 { cell(o.oid.to_string(), pal().text, cols[10].1) } else { dash(cols[10].1) },
                                 ])
                             })
                             .collect()
@@ -921,36 +921,36 @@ impl Parsec {
         let millis = |ms: u64| format!("{} ms", num::count(ms as i64));
         let widths = [150., 130., 80., 100., 100., 90.];
         let line = |cells: [(String, Rgba); 6], dot_color: Option<Rgba>| {
-            div().flex().h(px(22.)).items_center().border_b_1().border_color(BORDER.opacity(0.5)).children(cells.into_iter().enumerate().map(|(i, (text, color))| {
+            div().flex().h(px(22.)).items_center().border_b_1().border_color(pal().border.opacity(0.5)).children(cells.into_iter().enumerate().map(|(i, (text, color))| {
                 let c = div().w(px(widths[i])).flex_none().flex().gap_1p5().items_center().text_color(color);
                 let c = if i >= 2 { c.justify_end() } else { c };
-                c.when(i == 1 && dot_color.is_some(), |c| c.child(dot(dot_color.unwrap_or(MUTED)))).child(text)
+                c.when(i == 1 && dot_color.is_some(), |c| c.child(dot(dot_color.unwrap_or(pal().muted)))).child(text)
             }))
         };
-        let none = || (String::new(), MUTED);
+        let none = || (String::new(), pal().muted);
         let mut rows = vec![line(
             [
-                (if self.m.mainnet { "Mainnet" } else { "Testnet" }.into(), if self.m.mainnet { TEXT } else { WARN }),
+                (if self.m.mainnet { "Mainnet" } else { "Testnet" }.into(), if self.m.mainnet { pal().text } else { pal().warn }),
                 none(),
-                ("Ping".into(), MUTED),
-                ("Update every".into(), MUTED),
-                ("Last update".into(), MUTED),
-                ("Reconnects".into(), MUTED),
+                ("Ping".into(), pal().muted),
+                ("Update every".into(), pal().muted),
+                ("Last update".into(), pal().muted),
+                ("Reconnects".into(), pal().muted),
             ],
             None,
         )];
         for (name, c) in [("Market data", self.m.conn[0]), ("Account", self.m.conn[1])] {
             let (tint, state) = if !c.seen {
-                (MUTED, "not connected")
+                (pal().muted, "not connected")
             } else if c.up {
-                (BID, "connected")
+                (pal().bid, "connected")
             } else if c.reconnects > 0 {
-                (WARN, "reconnecting")
+                (pal().warn, "reconnecting")
             } else {
-                (ASK, "disconnected")
+                (pal().ask, "disconnected")
             };
-            let ping = if c.up && c.rtt_us != 0 { (millis(((c.rtt_us + 500) / 1000) as u64), if c.rtt_us > 250_000 { WARN } else { TEXT }) } else { none() };
-            rows.push(line([(name.into(), TEXT), (state.into(), tint), ping, none(), none(), if c.seen { (c.reconnects.to_string(), MUTED) } else { none() }], Some(tint)));
+            let ping = if c.up && c.rtt_us != 0 { (millis(((c.rtt_us + 500) / 1000) as u64), if c.rtt_us > 250_000 { pal().warn } else { pal().text }) } else { none() };
+            rows.push(line([(name.into(), pal().text), (state.into(), tint), ping, none(), none(), if c.seen { (c.reconnects.to_string(), pal().muted) } else { none() }], Some(tint)));
         }
         if let Some(market) = self.m.market() {
             for (name, clock) in [("Order book", market.book_clock), ("Best bid and offer", market.bbo_clock), ("Mark price", market.ctx_clock)] {
@@ -962,11 +962,11 @@ impl Parsec {
                 };
                 rows.push(line(
                     [
-                        (name.into(), TEXT),
-                        (state.into(), if quiet { WARN } else { MUTED }),
+                        (name.into(), pal().text),
+                        (state.into(), if quiet { pal().warn } else { pal().muted }),
                         none(),
-                        if clock.cadence_ms != 0 { (millis(clock.cadence_ms), MUTED) } else { none() },
-                        clock.age_ms().map_or_else(none, |age| (millis(age), if quiet { WARN } else { MUTED })),
+                        if clock.cadence_ms != 0 { (millis(clock.cadence_ms), pal().muted) } else { none() },
+                        clock.age_ms().map_or_else(none, |age| (millis(age), if quiet { pal().warn } else { pal().muted })),
                         none(),
                     ],
                     None,
@@ -976,7 +976,7 @@ impl Parsec {
         let budget = self.m.rate_budget.map(|left| {
             div().flex().gap(px(16.)).mt_2().child("Action budget").child(txt(
                 format!("{} left at the venue", num::count(left)),
-                if left < 100 { ASK } else if left < 1_000 { WARN } else { MUTED },
+                if left < 100 { pal().ask } else if left < 1_000 { pal().warn } else { pal().muted },
             ))
         });
         let notices: Vec<_> = self
@@ -984,7 +984,7 @@ impl Parsec {
             .notices
             .iter()
             .rev()
-            .map(|n| div().text_color(match n.level { 2.. => ASK, 1 => WARN, _ => MUTED }).child(n.text.clone()))
+            .map(|n| div().text_color(match n.level { 2.. => pal().ask, 1 => pal().warn, _ => pal().muted }).child(n.text.clone()))
             .collect();
         div()
             .size_full()
@@ -998,7 +998,7 @@ impl Parsec {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .child(txt(if notices.is_empty() { "No notices yet." } else { "Notices, newest first" }, MUTED))
+                    .child(txt(if notices.is_empty() { "No notices yet." } else { "Notices, newest first" }, pal().muted))
                     .children(notices),
             )
             .into_any_element()
@@ -1159,7 +1159,7 @@ fn para(text: impl Into<SharedString>, color: Rgba) -> Div {
 }
 
 fn rule() -> AnyElement {
-    div().h(px(1.)).bg(BORDER).my_1().into_any_element()
+    div().h(px(1.)).bg(pal().border).my_1().into_any_element()
 }
 
 impl Parsec {
@@ -1172,8 +1172,8 @@ impl Parsec {
                 return None;
             }
             let body = vec![
-                txt(format!("Close all {n} positions at market?"), TEXT).into_any_element(),
-                txt(format!("Each is sent as a reduce-only IOC at up to {slippage} slippage."), MUTED).into_any_element(),
+                txt(format!("Close all {n} positions at market?"), pal().text).into_any_element(),
+                txt(format!("Each is sent as a reduce-only IOC at up to {slippage} slippage."), pal().muted).into_any_element(),
                 rule(),
                 div()
                     .flex()
@@ -1203,8 +1203,8 @@ impl Parsec {
             let (mark, _) = self.row_mark(&p);
             let (pnl, _) = self.row_pnl(&p);
             let body = vec![
-                txt(format!("Close {} {coin} ({}) at market?", num::qty(p.szi.abs(), szd), if p.szi > 0 { "long" } else { "short" }), TEXT).into_any_element(),
-                txt(format!("Mark {} -- reduce-only IOC at up to {slippage} slippage.", num::px(mark, szd)), MUTED).into_any_element(),
+                txt(format!("Close {} {coin} ({}) at market?", num::qty(p.szi.abs(), szd), if p.szi > 0 { "long" } else { "short" }), pal().text).into_any_element(),
+                txt(format!("Mark {} -- reduce-only IOC at up to {slippage} slippage.", num::px(mark, szd)), pal().muted).into_any_element(),
                 txt(format!("Realizes {} before fees", num::usd(pnl)), signed(pnl)).into_any_element(),
                 rule(),
                 div()
@@ -1236,8 +1236,8 @@ impl Parsec {
         let szd = self.m.sz_decimals(&coin);
         let abs_size = p.szi.abs();
         let mut body = vec![
-            txt(format!("{coin} {} -- {} {coin}, entry {}", if p.szi > 0 { "long" } else { "short" }, num::qty(abs_size, szd), num::px(p.entry_px, szd)), TEXT).into_any_element(),
-            para("Reduce-only triggers. Leave a price blank to skip that leg, a size blank to use the whole position. The dialog stays open, so a scaled exit can be built one tranche at a time. A trigger in % is a move of the position (leverage included); a size in % is a share of the position.", MUTED).into_any_element(),
+            txt(format!("{coin} {} -- {} {coin}, entry {}", if p.szi > 0 { "long" } else { "short" }, num::qty(abs_size, szd), num::px(p.entry_px, szd)), pal().text).into_any_element(),
+            para("Reduce-only triggers. Leave a price blank to skip that leg, a size blank to use the whole position. The dialog stays open, so a scaled exit can be built one tranche at a time. A trigger in % is a move of the position (leverage included); a size in % is a share of the position.", pal().muted).into_any_element(),
             div()
                 .child(
                     checkbox("tpsl-dialog-limit", "Limit TP/SL", self.panels.limit)
@@ -1249,7 +1249,7 @@ impl Parsec {
                 )
                 .into_any_element(),
             rule(),
-            txt("Resting triggers", MUTED).into_any_element(),
+            txt("Resting triggers", pal().muted).into_any_element(),
         ];
         let (mut covered_tp, mut covered_sl) = (0, 0);
         let resting: Vec<Order> = self.m.open_orders.iter().filter(|o| o.coin == coin && o.is_trigger && o.trigger_px > 0).cloned().collect();
@@ -1262,8 +1262,8 @@ impl Parsec {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(txt(if o.is_tp() { "TP" } else { "SL" }, if o.is_tp() { BID } else { WARN }).w(px(24.)))
-                    .child(txt(format!("{}   {} {}", num::px(o.trigger_px, szd), order_size(o, szd), if o.sz > 0 { coin.as_str() } else { "" }), TEXT))
+                    .child(txt(if o.is_tp() { "TP" } else { "SL" }, if o.is_tp() { pal().bid } else { pal().warn }).w(px(24.)))
+                    .child(txt(format!("{}   {} {}", num::px(o.trigger_px, szd), order_size(o, szd), if o.sz > 0 { coin.as_str() } else { "" }), pal().text))
                     .child(small_button(SharedString::from(format!("tpsl-cancel-{}", o.oid)), "Cancel").on_click(cx.listener(move |this, _, _, cx| {
                         this.m.cancel(&target);
                         this.note("Sent: cancel trigger".into(), false);
@@ -1273,7 +1273,7 @@ impl Parsec {
             );
         }
         if resting.is_empty() {
-            body.push(txt("  none -- this position is unprotected", MUTED).into_any_element());
+            body.push(txt("  none -- this position is unprotected", pal().muted).into_any_element());
         } else {
             body.push(
                 txt(
@@ -1282,7 +1282,7 @@ impl Parsec {
                         num::qty(abs_size - covered_tp.min(abs_size), szd),
                         num::qty(abs_size - covered_sl.min(abs_size), szd)
                     ),
-                    MUTED,
+                    pal().muted,
                 )
                 .into_any_element(),
             );
@@ -1293,7 +1293,7 @@ impl Parsec {
         for (is_tp, leg) in [(true, &tp), (false, &sl)] {
             body.push(self.leg_row(is_tp, &coin, cx).into_any_element());
             if leg.present && !leg.valid {
-                body.push(txt(format!("  {}", if leg.error.is_empty() { "invalid" } else { leg.error }), ASK).into_any_element());
+                body.push(txt(format!("  {}", if leg.error.is_empty() { "invalid" } else { leg.error }), pal().ask).into_any_element());
             } else if leg.valid {
                 body.push(
                     txt(
@@ -1313,15 +1313,15 @@ impl Parsec {
         let (liq, estimate) = self.m.liquidation(p);
         if sl.valid && model::stop_beyond_liquidation(sl.trigger, liq, p.szi) {
             body.push(
-                para(format!("Stop is past the {}liquidation price {} -- you are liquidated before it can trigger", if estimate { "estimated " } else { "" }, num::px(liq, szd)), WARN)
+                para(format!("Stop is past the {}liquidation price {} -- you are liquidated before it can trigger", if estimate { "estimated " } else { "" }, num::px(liq, szd)), pal().warn)
                     .into_any_element(),
             );
         }
         if tp.valid && covered_tp + tp.sz > abs_size {
-            body.push(txt("Take profits would total more than the position.", WARN).into_any_element());
+            body.push(txt("Take profits would total more than the position.", pal().warn).into_any_element());
         }
         if sl.valid && covered_sl + sl.sz > abs_size {
-            body.push(txt("Stops would total more than the position.", WARN).into_any_element());
+            body.push(txt("Stops would total more than the position.", pal().warn).into_any_element());
         }
         body.push(rule());
         let can_place = (tp.valid || sl.valid) && !(tp.present && !tp.valid) && !(sl.present && !sl.valid);
@@ -1348,7 +1348,7 @@ impl Parsec {
                 .into_any_element(),
         );
         if let Some((text, error, _)) = self.panels.note.clone().filter(|(_, _, at)| now_ms() - at <= 6_000) {
-            body.push(txt(text, if error { ASK } else { BID }).into_any_element());
+            body.push(txt(text, if error { pal().ask } else { pal().bid }).into_any_element());
         }
         body
     }
@@ -1387,6 +1387,6 @@ impl Parsec {
                     .child(dropdown(SharedString::from(format!("leg-size-{is_tp}")), if leg.sz_coin { coin.to_string() } else { "%".to_string() }, 90.).on_click(cx.listener(move |this, _, w, cx| this.toggle(size_menu, w, cx))))
                     .when(open == Some(size_menu), |d| d.child(popup(div().on_mouse_down_out(Self::dismiss(cx)).children(size_units)))),
             )
-            .child(txt(if is_tp { "Take profit" } else { "Stop loss" }, TEXT))
+            .child(txt(if is_tp { "Take profit" } else { "Stop loss" }, pal().text))
     }
 }
