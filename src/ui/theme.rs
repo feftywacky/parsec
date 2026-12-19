@@ -5,25 +5,145 @@ const fn hex(v: u32) -> Rgba {
     Rgba { r: ((v >> 16) & 0xff) as f32 / 255., g: ((v >> 8) & 0xff) as f32 / 255., b: (v & 0xff) as f32 / 255., a: 1. }
 }
 
-pub const BG: Rgba = hex(0x1F2023);
-pub const RAISED: Rgba = hex(0x282A2E);
-pub const SUNKEN: Rgba = hex(0x191A1D);
-pub const BORDER: Rgba = hex(0x34373C);
-pub const TEXT: Rgba = hex(0xD3D6DA);
-pub const MUTED: Rgba = hex(0x868C95);
-pub const BID: Rgba = hex(0x5CC299);
-pub const ASK: Rgba = hex(0xDC707D);
-pub const WARN: Rgba = hex(0xD2AE6D);
-pub const ACCENT: Rgba = hex(0x8AA4C8);
-pub const BID_MUTED: Rgba = hex(0x2C443D);
-pub const ASK_MUTED: Rgba = hex(0x493237);
-pub const SEGMENT_ON: Rgba = hex(0x3C3F45);
-pub const GRID: Rgba = hex(0x2A2C31);
-pub const CHIP: Rgba = hex(0x32353A);
-pub const AXIS_MAJOR: Rgba = hex(0xB2B7BE);
+const fn alpha(c: Rgba, a: f32) -> Rgba {
+    Rgba { a, ..c }
+}
+
+pub struct Palette {
+    pub canvas: Rgba,
+    pub bg: Rgba,
+    pub sunken: Rgba,
+    pub raised: Rgba,
+    pub popover: Rgba,
+    pub selected: Rgba,
+    pub hover: Rgba,
+    pub border: Rgba,
+    pub grid: Rgba,
+    pub chip: Rgba,
+    pub text: Rgba,
+    pub muted: Rgba,
+    pub faint: Rgba,
+    pub axis: Rgba,
+    pub accent: Rgba,
+    pub on_fill: Rgba,
+    pub bid: Rgba,
+    pub ask: Rgba,
+    pub warn: Rgba,
+    pub bid_soft: Rgba,
+    pub ask_soft: Rgba,
+    pub crosshair: Rgba,
+    pub measure: Rgba,
+    pub scrim: Rgba,
+}
+
+const DARK_BID: Rgba = hex(0x3FD3B0);
+const DARK_ASK: Rgba = hex(0xEE6F86);
+const LIGHT_BID: Rgba = hex(0x087F62);
+const LIGHT_ASK: Rgba = hex(0xC4365A);
+
+pub const DARK: Palette = Palette {
+    canvas: hex(0x0A1216),
+    bg: hex(0x0F1A1F),
+    sunken: hex(0x0A1216),
+    raised: hex(0x17242A),
+    popover: hex(0x16252B),
+    selected: hex(0x203139),
+    hover: Rgba { r: 1., g: 1., b: 1., a: 0.05 },
+    border: hex(0x1E2C33),
+    grid: hex(0x142228),
+    chip: hex(0x22343C),
+    text: hex(0xF2F7F7),
+    muted: hex(0x8FA0A3),
+    faint: hex(0x44575C),
+    axis: hex(0xC3D0D2),
+    accent: hex(0x50D2C1),
+    on_fill: hex(0x062019),
+    bid: DARK_BID,
+    ask: DARK_ASK,
+    warn: hex(0xF2C66D),
+    bid_soft: alpha(DARK_BID, 0.14),
+    ask_soft: alpha(DARK_ASK, 0.14),
+    crosshair: hex(0x7F9396),
+    measure: hex(0x1B6F68),
+    scrim: Rgba { r: 0., g: 0., b: 0., a: 0.6 },
+};
+
+pub const LIGHT: Palette = Palette {
+    canvas: hex(0xEBF2F2),
+    bg: hex(0xFAFDFD),
+    sunken: hex(0xEBF2F2),
+    raised: hex(0xEEF4F4),
+    popover: hex(0xFFFFFF),
+    selected: hex(0xDDE9E9),
+    hover: Rgba { r: 0., g: 0., b: 0., a: 0.04 },
+    border: hex(0xDCE7E7),
+    grid: hex(0xEAF2F2),
+    chip: hex(0xDCE8E8),
+    text: hex(0x0C1D22),
+    muted: hex(0x52676B),
+    faint: hex(0xAFC0C2),
+    axis: hex(0x2E4247),
+    accent: hex(0x0B8275),
+    on_fill: hex(0xFFFFFF),
+    bid: LIGHT_BID,
+    ask: LIGHT_ASK,
+    warn: hex(0x97650C),
+    bid_soft: alpha(LIGHT_BID, 0.12),
+    ask_soft: alpha(LIGHT_ASK, 0.12),
+    crosshair: hex(0x95A7AA),
+    measure: hex(0x0A7468),
+    scrim: Rgba { r: 0., g: 0., b: 0., a: 0.28 },
+};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Appearance::System => "System",
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
+        }
+    }
+
+    pub fn is_dark(self, system: WindowAppearance) -> bool {
+        match self {
+            Appearance::System => matches!(system, WindowAppearance::Dark | WindowAppearance::VibrantDark),
+            Appearance::Light => false,
+            Appearance::Dark => true,
+        }
+    }
+
+    pub fn forced(self) -> Option<WindowAppearance> {
+        match self {
+            Appearance::System => None,
+            Appearance::Light => Some(WindowAppearance::Light),
+            Appearance::Dark => Some(WindowAppearance::Dark),
+        }
+    }
+}
+
+static DARK_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn pal() -> &'static Palette {
+    if DARK_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) { &DARK } else { &LIGHT }
+}
+
+pub fn set_dark(dark: bool) -> bool {
+    DARK_ACTIVE.swap(dark, std::sync::atomic::Ordering::Relaxed) != dark
+}
 
 pub fn signed(value: i64) -> Rgba {
-    if value >= 0 { BID } else { ASK }
+    if value >= 0 { pal().bid } else { pal().ask }
 }
 
 pub fn txt(text: impl Into<SharedString>, color: Rgba) -> Div {
@@ -36,7 +156,7 @@ pub fn slot(text: impl Into<SharedString>, color: Rgba, width: f32, right: bool)
 }
 
 pub fn stat(label: &str, value: impl Into<SharedString>, color: Rgba, width: f32) -> Div {
-    div().flex().gap_1p5().items_center().child(txt(label.to_string(), MUTED)).child(slot(value, color, width, false))
+    div().flex().gap_1p5().items_center().child(txt(label.to_string(), pal().muted)).child(slot(value, color, width, false))
 }
 
 pub fn dot(color: Rgba) -> Div {
@@ -53,12 +173,12 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, enabled:
         .justify_center()
         .rounded(px(3.))
         .border_1()
-        .border_color(BORDER)
-        .bg(RAISED)
+        .border_color(pal().border)
+        .bg(pal().raised)
         .whitespace_nowrap()
-        .text_color(if enabled { TEXT } else { MUTED })
+        .text_color(if enabled { pal().text } else { pal().muted })
         .child(label.into());
-    if enabled { b.cursor_pointer().hover(|s| s.bg(SEGMENT_ON)) } else { b.opacity(0.6) }
+    if enabled { b.cursor_pointer().hover(|s| s.bg(pal().selected)) } else { b.opacity(0.6) }
 }
 
 pub fn small_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
@@ -74,10 +194,10 @@ pub fn segment(id: impl Into<ElementId>, label: &'static str, active: bool, on: 
         .items_center()
         .justify_center()
         .rounded(px(4.))
-        .bg(if active { on } else { RAISED })
-        .text_color(if active { on_text } else { MUTED })
+        .bg(if active { on } else { pal().raised })
+        .text_color(if active { on_text } else { pal().muted })
         .child(label);
-    if enabled { b.cursor_pointer().hover(|s| s.border_1().border_color(TEXT.opacity(0.35))) } else { b.opacity(0.5) }
+    if enabled { b.cursor_pointer().hover(|s| s.border_1().border_color(pal().text.opacity(0.35))) } else { b.opacity(0.5) }
 }
 
 pub fn checkbox(id: impl Into<ElementId>, label: &'static str, checked: bool) -> Stateful<Div> {
@@ -92,12 +212,12 @@ pub fn checkbox(id: impl Into<ElementId>, label: &'static str, checked: bool) ->
                 .size(px(14.))
                 .rounded(px(3.))
                 .border_1()
-                .border_color(BORDER)
-                .bg(if checked { ACCENT } else { RAISED })
+                .border_color(pal().border)
+                .bg(if checked { pal().accent } else { pal().raised })
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(BG)
+                .text_color(pal().on_fill)
                 .text_size(px(10.))
                 .child(if checked { "✓" } else { "" }),
         )
@@ -112,10 +232,10 @@ impl Render for Tip {
             .px_2()
             .py_1()
             .rounded(px(4.))
-            .bg(RAISED)
+            .bg(pal().popover)
             .border_1()
-            .border_color(BORDER)
-            .text_color(TEXT)
+            .border_color(pal().border)
+            .text_color(pal().text)
             .text_size(px(13.))
             .children(self.0.split('\n').map(|line| div().child(SharedString::from(line.to_string()))).collect::<Vec<_>>())
     }
@@ -131,7 +251,7 @@ where
     F: Fn(usize) -> L,
     L: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
-    div().flex().h(px(28.)).flex_none().border_b_1().border_color(BORDER).children(labels.iter().enumerate().map(|(i, label)| {
+    div().flex().h(px(28.)).flex_none().border_b_1().border_color(pal().border).children(labels.iter().enumerate().map(|(i, label)| {
         div()
             .id(ElementId::Name(format!("tab-{label}").into()))
             .px_3()
@@ -139,9 +259,9 @@ where
             .flex()
             .items_center()
             .cursor_pointer()
-            .text_color(if i == selected { TEXT } else { MUTED })
-            .when(i == selected, |d| d.border_b_2().border_color(ACCENT))
-            .hover(|s| s.text_color(TEXT))
+            .text_color(if i == selected { pal().text } else { pal().muted })
+            .when(i == selected, |d| d.border_b_2().border_color(pal().accent))
+            .hover(|s| s.text_color(pal().text))
             .on_click(on_select(i))
             .child(*label)
     }))
@@ -155,24 +275,24 @@ pub fn slider(id: &'static str, fraction: f32, label: String, bounds: std::rc::R
         .flex_1()
         .h(px(22.))
         .rounded(px(3.))
-        .bg(RAISED)
+        .bg(pal().raised)
         .border_1()
-        .border_color(BORDER)
+        .border_color(pal().border)
         .cursor_pointer()
         .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
-        .child(div().absolute().left_0().top_0().bottom_0().w(relative(fraction)).rounded(px(3.)).bg(ACCENT.opacity(0.25)))
-        .child(div().absolute().top_0().bottom_0().left(relative(fraction)).w(px(3.)).ml(px(-1.5)).bg(ACCENT))
-        .child(div().absolute().size_full().flex().items_center().justify_center().text_color(TEXT).child(label))
+        .child(div().absolute().left_0().top_0().bottom_0().w(relative(fraction)).rounded(px(3.)).bg(pal().accent.opacity(0.25)))
+        .child(div().absolute().top_0().bottom_0().left(relative(fraction)).w(px(3.)).ml(px(-1.5)).bg(pal().accent))
+        .child(div().absolute().size_full().flex().items_center().justify_center().text_color(pal().text).child(label))
 }
 
 pub fn panel() -> Div {
-    div().flex().flex_col().overflow_hidden().border_1().border_color(BORDER).bg(BG)
+    div().flex().flex_col().overflow_hidden().border_1().border_color(pal().canvas).bg(pal().bg)
 }
 
 pub fn popup(child: impl IntoElement) -> Deferred {
     deferred(
         anchored().snap_to_window_with_margin(px(8.)).child(
-            div().occlude().mt_1().p_1().rounded(px(4.)).bg(RAISED).border_1().border_color(BORDER).shadow_md().child(child),
+            div().occlude().mt_1().p_1().rounded(px(4.)).bg(pal().popover).border_1().border_color(pal().border).shadow_md().child(child),
         ),
     )
     .with_priority(2)
@@ -186,8 +306,8 @@ pub fn menu_item(id: impl Into<ElementId>, label: impl Into<SharedString>, selec
         .rounded(px(3.))
         .cursor_pointer()
         .whitespace_nowrap()
-        .text_color(if selected { ACCENT } else { TEXT })
-        .hover(|s| s.bg(SEGMENT_ON))
+        .text_color(if selected { pal().accent } else { pal().text })
+        .hover(|s| s.bg(pal().selected))
         .child(label.into())
 }
 
@@ -205,9 +325,9 @@ pub fn dropdown_fit(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
             .min_w_0()
             .px_1p5()
             .rounded(px(3.))
-            .group_hover("dropdown", |s| s.bg(RAISED))
+            .group_hover("dropdown", |s| s.bg(pal().raised))
             .child(div().min_w_0().whitespace_nowrap().overflow_hidden().child(label.into()))
-            .child(txt("▾", MUTED)),
+            .child(txt("▾", pal().muted)),
     )
 }
 
@@ -218,6 +338,6 @@ pub fn ui_font() -> Font {
 }
 
 pub fn text_width(window: &Window, text: &str, size: f32) -> f32 {
-    let run = TextRun { len: text.len(), font: ui_font(), color: TEXT.into(), background_color: None, underline: None, strikethrough: None };
+    let run = TextRun { len: text.len(), font: ui_font(), color: pal().text.into(), background_color: None, underline: None, strikethrough: None };
     f32::from(window.text_system().shape_line(text.to_string().into(), px(size), &[run], None).width)
 }

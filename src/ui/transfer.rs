@@ -97,10 +97,10 @@ impl Parsec {
             )
         };
         let status = match (problem, &self.m.transfer) {
-            (Some(text), _) => Some(txt(text, ASK)),
-            (None, Some(Progress::Working(text))) => Some(txt(text.clone(), WARN)),
-            (None, Some(Progress::Done(text))) => Some(para(text.clone(), BID)),
-            (None, Some(Progress::Failed(text))) => Some(para(text.clone(), ASK)),
+            (Some(text), _) => Some(txt(text, pal().ask)),
+            (None, Some(Progress::Working(text))) => Some(txt(text.clone(), pal().warn)),
+            (None, Some(Progress::Done(text))) => Some(para(text.clone(), pal().bid)),
+            (None, Some(Progress::Failed(text))) => Some(para(text.clone(), pal().ask)),
             (None, None) => None,
         };
         let max = available.map(|v| v - v % 100).filter(|v| *v > 0 && !working);
@@ -122,14 +122,14 @@ impl Parsec {
                 })
             })
             .into_any_element(),
-            para(route, TEXT).into_any_element(),
-            txt(holdings, MUTED).into_any_element(),
+            para(route, pal().text).into_any_element(),
+            txt(holdings, pal().muted).into_any_element(),
             div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .child(div().flex_1().child(self.transfer.amount.clone()))
-                .child(txt("USDC", MUTED))
+                .child(txt("USDC", pal().muted))
                 .child(button("transfer-max", "Max", max.is_some()).w(px(56.)).when_some(max, |b, max| {
                     b.on_click(cx.listener(move |this, _, _, cx| {
                         this.transfer.amount.update(cx, |input, cx| input.set(&num::wire(max), cx));
@@ -137,10 +137,10 @@ impl Parsec {
                     }))
                 }))
                 .into_any_element(),
-            para(terms, MUTED).into_any_element(),
+            para(terms, pal().muted).into_any_element(),
             rule().into_any_element(),
-            txt("Wallet private key", TEXT).into_any_element(),
-            txt("Signs this one transfer, then wiped. Never stored, never sent.", MUTED).into_any_element(),
+            txt("Wallet private key", pal().text).into_any_element(),
+            txt("Signs this one transfer, then wiped. Never stored, never sent.", pal().muted).into_any_element(),
             self.transfer.key.clone().into_any_element(),
         ];
         body.extend(status.map(IntoElement::into_any_element));

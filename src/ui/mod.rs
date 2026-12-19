@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use theme::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-actions!(parsec, [Quit, Escape]);
+actions!(parsec, [Quit, Escape, UseSystemAppearance, UseLightAppearance, UseDarkAppearance]);
 
 const TICKET_MIN: f32 = 300.;
 const TICKET_MAX: f32 = 640.;
@@ -42,6 +42,7 @@ pub enum Popup {
     SlUnit,
     LegUnit(bool),
     LegSizeUnit(bool),
+    Appearance,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -77,6 +78,8 @@ pub struct Parsec {
     leverage_bounds: Rc<Cell<Bounds<Pixels>>>,
     root_focus: FocusHandle,
     just_closed: Option<(Popup, Instant)>,
+    appearance: Appearance,
+    prefs_path: PathBuf,
 }
 
 pub fn run(mainnet: bool, keystore: PathBuf) {
@@ -84,7 +87,9 @@ pub fn run(mainnet: bool, keystore: PathBuf) {
         input::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("escape", Escape, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.set_menus([Menu::new("Parsec").items([MenuItem::action("Quit Parsec", Quit)])]);
+        let prefs_path = layout::prefs_path();
+        let appearance = layout::load_prefs(&prefs_path).appearance;
+        apply_appearance(appearance, cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -99,13 +104,13 @@ pub fn run(mainnet: bool, keystore: PathBuf) {
             titlebar: Some(TitlebarOptions { title: Some("Parsec".into()), ..Default::default() }),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| cx.new(|cx| Parsec::new(venue, events, keystore, window, cx))).detach_and_log_err(cx);
+        cx.open_window(options, move |window, cx| cx.new(|cx| Parsec::new(venue, events, keystore, (appearance, prefs_path), window, cx))).detach_and_log_err(cx);
         cx.activate(true);
     });
 }
 
 impl Parsec {
-    fn new(venue: Venue, mut events: UnboundedReceiver<Event>, keystore: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(venue: Venue, mut events: UnboundedReceiver<Event>, keystore: PathBuf, prefs: (Appearance, PathBuf), window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             while let Some(first) = events.recv().await {
                 let mut batch = vec![first];
@@ -139,6 +144,12 @@ impl Parsec {
                 {
                     break;
                 }
+            }
+        })
+        .detach();
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if set_dark(this.appearance.is_dark(window.appearance())) {
+                cx.refresh_windows();
             }
         })
         .detach();
@@ -189,6 +200,8 @@ impl Parsec {
             leverage_bounds: Rc::default(),
             root_focus: cx.focus_handle(),
             just_closed: None,
+            appearance: prefs.0,
+            prefs_path: prefs.1,
         };
         parsec.m.tick();
         parsec.focus_dialog(window, cx);
@@ -316,8 +329,8 @@ impl Parsec {
             .child(
                 div()
                     .map(|d| if vertical { d.w(px(2.)).h_full() } else { d.h(px(2.)).w_full() })
-                    .when(held, |d| d.bg(ACCENT))
-                    .group_hover(id, |s| s.bg(ACCENT)),
+                    .when(held, |d| d.bg(pal().accent))
+                    .group_hover(id, |s| s.bg(pal().accent)),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -357,6 +370,50 @@ impl Parsec {
         self.saved_layout = Some(snapshot);
     }
 
+    fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        self.open = None;
+        if self.appearance != appearance {
+            self.appearance = appearance;
+            if let Err(e) = layout::save(&self.prefs_path, &layout::Prefs { appearance }) {
+                self.m.notice(1, format!("could not save the appearance setting: {e}"));
+            }
+        }
+        apply_appearance(appearance, cx);
+        cx.notify();
+    }
+
+    fn appearance_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let current = self.appearance;
+        div()
+            .child(
+                div()
+                    .id("appearance")
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal().raised))
+                    .tooltip(tip("Appearance: System, Light or Dark"))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle(Popup::Appearance, window, cx)))
+                    .child(
+                        div()
+                            .size(px(12.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(pal().muted)
+                            .child(div().w(px(5.)).h_full().rounded_l(px(5.)).bg(pal().muted)),
+                    ),
+            )
+            .when(self.open == Some(Popup::Appearance), |d| {
+                d.child(popup(div().w(px(120.)).on_mouse_down_out(Self::dismiss(cx)).children(Appearance::ALL.into_iter().map(|option| {
+                    menu_item(SharedString::from(format!("appearance-{}", option.label())), option.label(), option == current)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_appearance(option, cx)))
+                }))))
+            })
+    }
+
     fn end_drag(&mut self) {
         if self.drag.take() == Some(Drag::Leverage) {
             self.ticket.request_margin_setting(&self.m);
@@ -369,14 +426,14 @@ impl Parsec {
         let conn = |label: &'static str, i: usize, healthy: bool, tooltip: &'static str| {
             let c = self.m.conn[i];
             let (dot_color, tint, text) = if !c.seen {
-                (MUTED, MUTED, "--".to_string())
+                (pal().muted, pal().muted, "--".to_string())
             } else if !c.up {
-                let color = if c.reconnects > 0 { WARN } else { ASK };
+                let color = if c.reconnects > 0 { pal().warn } else { pal().ask };
                 (color, color, if c.reconnects > 0 { "retry".into() } else { "down".into() })
             } else if c.rtt_us == 0 {
-                (if healthy { BID } else { WARN }, MUTED, "--".into())
+                (if healthy { pal().bid } else { pal().warn }, pal().muted, "--".into())
             } else {
-                (if healthy { BID } else { WARN }, if c.rtt_us > 250_000 { WARN } else { TEXT }, format!("{} ms", (c.rtt_us + 500) / 1000))
+                (if healthy { pal().bid } else { pal().warn }, if c.rtt_us > 250_000 { pal().warn } else { pal().text }, format!("{} ms", (c.rtt_us + 500) / 1000))
             };
             div()
                 .id(label)
@@ -384,7 +441,7 @@ impl Parsec {
                 .items_center()
                 .gap_1p5()
                 .child(dot(dot_color))
-                .child(txt(label, MUTED))
+                .child(txt(label, pal().muted))
                 .child(slot(text, tint, 56., true))
                 .tooltip(tip(tooltip))
         };
@@ -402,15 +459,15 @@ impl Parsec {
             .h(px(28.))
             .px_3()
             .gap(px(20.))
-            .bg(SUNKEN)
+            .bg(pal().sunken)
             .border_b_1()
-            .border_color(BORDER)
+            .border_color(pal().canvas)
             .child(
                 div()
                     .flex()
                     .gap_1p5()
-                    .child(txt("Hyperliquid", MUTED))
-                    .child(txt(if self.m.mainnet { "Mainnet" } else { "Testnet" }, if self.m.mainnet { TEXT } else { WARN })),
+                    .child(txt("Hyperliquid", pal().muted))
+                    .child(txt(if self.m.mainnet { "Mainnet" } else { "Testnet" }, if self.m.mainnet { pal().text } else { pal().warn })),
             )
             .child(conn("Market", 0, quotes, "The market data connection and its ping round trip. A quote is about half\nthat old when it arrives. Amber: connected, but no quotes yet."))
             .child(conn("Account", 1, account, "The account connection and its ping round trip. An order costs the whole\nround trip before its acknowledgement is back. Amber: connected, but the\naccount has not loaded yet."))
@@ -435,6 +492,7 @@ impl Parsec {
                     cx.notify();
                 }))
             }))
+            .child(self.appearance_menu(cx))
     }
 }
 
@@ -458,11 +516,14 @@ impl Render for Parsec {
             .size_full()
             .flex()
             .flex_col()
-            .bg(BG)
-            .text_color(TEXT)
+            .bg(pal().canvas)
+            .text_color(pal().text)
             .font_family(ui_font().family)
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(14.))
+            .on_action(cx.listener(|this, _: &UseSystemAppearance, _, cx| this.set_appearance(Appearance::System, cx)))
+            .on_action(cx.listener(|this, _: &UseLightAppearance, _, cx| this.set_appearance(Appearance::Light, cx)))
+            .on_action(cx.listener(|this, _: &UseDarkAppearance, _, cx| this.set_appearance(Appearance::Dark, cx)))
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.transfer.open {
                     this.close_transfer(window, cx);
@@ -579,6 +640,22 @@ impl Parsec {
                 })
             }))
             .child(div().flex_1().min_h_0().p_2().child(body))
+    }
+}
+
+fn apply_appearance(appearance: Appearance, cx: &mut App) {
+    cx.set_window_appearance(appearance.forced());
+    let item = |option: Appearance, action: Box<dyn Action>| MenuItem::Action { name: option.label().into(), action, os_action: None, checked: option == appearance, disabled: false };
+    cx.set_menus([
+        Menu::new("Parsec").items([MenuItem::action("Quit Parsec", Quit)]),
+        Menu::new("View").items([MenuItem::submenu(Menu::new("Appearance").items([
+            item(Appearance::System, Box::new(UseSystemAppearance)),
+            item(Appearance::Light, Box::new(UseLightAppearance)),
+            item(Appearance::Dark, Box::new(UseDarkAppearance)),
+        ]))]),
+    ]);
+    if set_dark(appearance.is_dark(cx.window_appearance())) {
+        cx.refresh_windows();
     }
 }
 

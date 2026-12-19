@@ -118,7 +118,7 @@ impl Dialogs {
 }
 
 pub fn banner(mainnet: bool, suffix: &str) -> Div {
-    txt(format!("{}{suffix}", if mainnet { "MAINNET" } else { "TESTNET" }), if mainnet { ASK } else { WARN })
+    txt(format!("{}{suffix}", if mainnet { "MAINNET" } else { "TESTNET" }), if mainnet { pal().ask } else { pal().warn })
 }
 
 pub fn para(text: impl Into<SharedString>, color: Rgba) -> Div {
@@ -126,7 +126,7 @@ pub fn para(text: impl Into<SharedString>, color: Rgba) -> Div {
 }
 
 pub fn rule() -> Div {
-    div().h(px(1.)).bg(BORDER).my_1()
+    div().h(px(1.)).bg(pal().border).my_1()
 }
 
 impl Parsec {
@@ -170,7 +170,7 @@ impl Parsec {
                 .absolute()
                 .inset_0()
                 .occlude()
-                .bg(gpui::black().opacity(0.55))
+                .bg(pal().scrim)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -182,9 +182,9 @@ impl Parsec {
                         .gap_2()
                         .p_4()
                         .rounded(px(6.))
-                        .bg(RAISED)
+                        .bg(pal().popover)
                         .border_1()
-                        .border_color(BORDER)
+                        .border_color(pal().border)
                         .shadow_lg()
                         .child(div().text_size(px(16.)).child(title))
                         .children(body),
@@ -199,15 +199,15 @@ impl Parsec {
         let header = self.m.keystore_header.as_ref();
         let mut body = vec![
             banner(self.m.mainnet, " keystore").into_any_element(),
-            para("Enter the passphrase for this keystore. It unlocks the agent key that signs orders; the key stays in this process and is never written anywhere.", TEXT).into_any_element(),
+            para("Enter the passphrase for this keystore. It unlocks the agent key that signs orders; the key stays in this process and is never written anywhere.", pal().text).into_any_element(),
         ];
         if let Some(k) = header {
-            body.push(txt(format!("Account: {}", k.master_address), MUTED).into_any_element());
+            body.push(txt(format!("Account: {}", k.master_address), pal().muted).into_any_element());
             let now = now_ms();
             if k.valid_until_ms > now && k.valid_until_ms - now <= 14 * DAY_MS {
                 let days = (k.valid_until_ms - now) / DAY_MS;
                 body.push(
-                    para(format!("Agent approval expires in {days} day{}. Start fresh before then to avoid refused orders.", if days == 1 { "" } else { "s" }), WARN)
+                    para(format!("Agent approval expires in {days} day{}. Start fresh before then to avoid refused orders.", if days == 1 { "" } else { "s" }), pal().warn)
                         .into_any_element(),
                 );
             }
@@ -216,9 +216,9 @@ impl Parsec {
         self.dialogs.passphrase.update(cx, |i, _| i.disabled = unlocking);
         body.push(self.dialogs.passphrase.clone().into_any_element());
         if unlocking {
-            body.push(txt("Unlocking... this takes a few seconds by design.", WARN).into_any_element());
+            body.push(txt("Unlocking... this takes a few seconds by design.", pal().warn).into_any_element());
         } else if let (Auth::Failed(reason), true) = (&auth, self.dialogs.unlock_attempted) {
-            body.push(para(if reason.is_empty() { "Could not unlock the keystore.".to_string() } else { reason.clone() }, ASK).into_any_element());
+            body.push(para(if reason.is_empty() { "Could not unlock the keystore.".to_string() } else { reason.clone() }, pal().ask).into_any_element());
         }
         let can_submit = !unlocking && !self.dialogs.passphrase.read(cx).text().is_empty();
         body.push(
@@ -251,15 +251,15 @@ impl Parsec {
                 )
                 .into_any_element(),
         );
-        body.push(txt(READ_ONLY_NOTE, MUTED).into_any_element());
+        body.push(txt(READ_ONLY_NOTE, pal().muted).into_any_element());
         body
     }
 
     fn connect_body(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mainnet = self.m.mainnet;
         let (working, message) = match &self.m.setup {
-            Setup::Working(text) => (true, Some((text.clone(), WARN))),
-            Setup::Failed(text) => (false, Some((text.clone(), ASK))),
+            Setup::Working(text) => (true, Some((text.clone(), pal().warn))),
+            Setup::Failed(text) => (false, Some((text.clone(), pal().ask))),
             Setup::Idle => (false, None),
         };
         let d = &self.dialogs;
@@ -273,26 +273,26 @@ impl Parsec {
         let confirmed = !mainnet || d.typed_mainnet.read(cx).text() == "MAINNET";
         let status = match (message, pass_typed && !matched) {
             (Some((text, color)), _) => para(text, color),
-            (None, true) => txt("Passphrases do not match.", ASK),
-            (None, false) => para(format!("Keystore: {}", self.m.keystore.display()), MUTED),
+            (None, true) => txt("Passphrases do not match.", pal().ask),
+            (None, false) => para(format!("Keystore: {}", self.m.keystore.display()), pal().muted),
         };
         let can_connect = !working && filled && matched && confirmed;
-        let step = |label: &'static str| txt(label, TEXT);
+        let step = |label: &'static str| txt(label, pal().text);
         let mut body = vec![
             banner(mainnet, if mainnet { " -- real funds" } else { "" }).into_any_element(),
-            para("parsec does not store your wallet's key. It creates a separate agent wallet, uses your key once to approve it, and stores only the agent key, encrypted. The agent can trade this account but cannot withdraw from it.", TEXT).into_any_element(),
+            para("parsec does not store your wallet's key. It creates a separate agent wallet, uses your key once to approve it, and stores only the agent key, encrypted. The agent can trade this account but cannot withdraw from it.", pal().text).into_any_element(),
             rule().into_any_element(),
             step("1. Wallet private key").into_any_element(),
-            txt("   Signs one approval, then wiped. Never stored, never sent.", MUTED).into_any_element(),
+            txt("   Signs one approval, then wiped. Never stored, never sent.", pal().muted).into_any_element(),
             d.master.clone().into_any_element(),
             step("2. Choose a keystore passphrase").into_any_element(),
-            para("   A new password. It encrypts the agent key on this machine, and parsec asks for it each time it starts.", MUTED).into_any_element(),
+            para("   A new password. It encrypts the agent key on this machine, and parsec asks for it each time it starts.", pal().muted).into_any_element(),
             d.new_pass.clone().into_any_element(),
             step("3. Confirm that passphrase").into_any_element(),
             d.confirm.clone().into_any_element(),
         ];
         if mainnet {
-            body.push(txt("Type MAINNET to confirm:", WARN).into_any_element());
+            body.push(txt("Type MAINNET to confirm:", pal().warn).into_any_element());
             body.push(d.typed_mainnet.clone().into_any_element());
         }
         body.push(status.into_any_element());
@@ -319,22 +319,22 @@ impl Parsec {
         let expiry = self.dialogs.reset_for_expiry;
         let mut body = vec![banner(mainnet, if mainnet { " -- real funds" } else { "" }).into_any_element()];
         if expiry {
-            body.push(para("This keystore's agent wallet has passed its approval deadline. The venue no longer accepts orders signed by it, and no passphrase changes that.", TEXT).into_any_element());
-            body.push(para("To trade again, approve a fresh agent wallet. That needs your wallet's key once more, for one signature, and a passphrase for the new keystore.", TEXT).into_any_element());
+            body.push(para("This keystore's agent wallet has passed its approval deadline. The venue no longer accepts orders signed by it, and no passphrase changes that.", pal().text).into_any_element());
+            body.push(para("To trade again, approve a fresh agent wallet. That needs your wallet's key once more, for one signature, and a passphrase for the new keystore.", pal().text).into_any_element());
         } else {
-            body.push(para("This deletes every keystore on this machine -- both mainnet and testnet -- and returns parsec to its first-run state.", TEXT).into_any_element());
-            body.push(para("The agent keys in them are the only copies. They cannot be recovered from a passphrase, a seed phrase, or your wallet.", ASK).into_any_element());
+            body.push(para("This deletes every keystore on this machine -- both mainnet and testnet -- and returns parsec to its first-run state.", pal().text).into_any_element());
+            body.push(para("The agent keys in them are the only copies. They cannot be recovered from a passphrase, a seed phrase, or your wallet.", pal().ask).into_any_element());
         }
-        body.push(para("Your funds are untouched. An agent key can trade but never withdraw, and it is separate from your wallet's key, which parsec has never stored.", MUTED).into_any_element());
-        body.push(para("This clears parsec's local copy only. The approval itself stays on file at the venue until it lapses; revoking it needs the wallet key parsec does not keep.", MUTED).into_any_element());
+        body.push(para("Your funds are untouched. An agent key can trade but never withdraw, and it is separate from your wallet's key, which parsec has never stored.", pal().muted).into_any_element());
+        body.push(para("This clears parsec's local copy only. The approval itself stays on file at the venue until it lapses; revoking it needs the wallet key parsec does not keep.", pal().muted).into_any_element());
         body.push(rule().into_any_element());
         let confirmed = expiry || self.dialogs.typed_reset.read(cx).text() == "RESET";
         if !expiry {
-            body.push(txt("Type RESET to confirm:", WARN).into_any_element());
+            body.push(txt("Type RESET to confirm:", pal().warn).into_any_element());
             body.push(self.dialogs.typed_reset.clone().into_any_element());
         }
         if let Some(error) = &self.dialogs.reset_error {
-            body.push(para(error.clone(), ASK).into_any_element());
+            body.push(para(error.clone(), pal().ask).into_any_element());
         }
         body.push(
             div()
@@ -369,7 +369,7 @@ impl Parsec {
                 })))
                 .into_any_element(),
         );
-        body.push(txt(READ_ONLY_NOTE, MUTED).into_any_element());
+        body.push(txt(READ_ONLY_NOTE, pal().muted).into_any_element());
         body
     }
 }
