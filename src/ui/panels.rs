@@ -333,19 +333,10 @@ impl Parsec {
                                 }))))
                             }),
                     )
-                    .child(
-                        div()
-                            .child(suffix("book-unit", unit.clone(), open == Some(Popup::BookUnit)).height(26.).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::BookUnit, w, cx))))
-                            .when(open == Some(Popup::BookUnit), |d| {
-                                d.child(popup(div().w(px(120.)).on_mouse_down_out(Self::dismiss(cx)).children([("USDC".to_string(), true), (coin.clone(), false)].into_iter().map(|(label, in_usd)| {
-                                    menu_item(SharedString::from(format!("unit-{in_usd}")), label, in_usd == usd).on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open = None;
-                                        this.book_usd = in_usd;
-                                        cx.notify();
-                                    }))
-                                }))))
-                            }),
-                    ),
+                    .child(flip("book-unit", unit, if usd { &coin } else { "USDC" }, !usd).height(26.).on_click(cx.listener(|this, _, _, cx| {
+                        this.book_usd = !this.book_usd;
+                        cx.notify();
+                    }))),
             )
             .child(
                 div()
@@ -358,8 +349,8 @@ impl Parsec {
                     .border_b_1()
                     .border_color(pal().border)
                     .child(div().flex_1().child("Price"))
-                    .child(div().w(relative(0.36)).flex_none().whitespace_nowrap().flex().justify_end().child(format!("Size ({unit})")))
-                    .child(div().w(relative(0.39)).flex_none().whitespace_nowrap().flex().justify_end().child(format!("Total ({unit})"))),
+                    .child(div().w(relative(0.36)).flex_none().whitespace_nowrap().flex().justify_end().child("Size"))
+                    .child(div().w(relative(0.39)).flex_none().whitespace_nowrap().flex().justify_end().child("Total")),
             )
             .child(
                 div()
@@ -700,11 +691,11 @@ impl Parsec {
         lines.push(line("Total margin used", marks.total_margin_used, None));
         lines.push(line("Total notional position", marks.total_ntl_pos, None));
         lines.push(line("Withdrawable", if self.m.pooled == Some(true) { self.m.withdrawable().unwrap_or(0) } else { marks.withdrawable }, None));
-        let available = self.m.free_collateral(marks.withdrawable);
-        lines.push(line("Available margin", available, Some("What can back a new position at the current price. Unrealized profit on open\npositions counts here, so this moves with every tick.")));
+        let available = self.m.free_collateral();
+        lines.push(line("Available margin", available, Some("What Hyperliquid lets you put behind a new position right now. Unrealized\nprofit on open positions counts here, so this moves with the price.")));
         let has_positions = self.m.positions().next().is_some();
         if has_positions {
-            lines.push(line("USDC available (cash)", self.m.cash_collateral(available), Some("Available margin without open profit and loss: idle USDC, plus equity\nvalued at entry, minus margin already posted. Sizing off this never sizes\noff a paper gain.")));
+            lines.push(line("USDC available (cash)", self.m.cash_collateral(), Some("Available margin without open profit and loss: idle USDC, plus equity\nvalued at entry, minus margin already posted. Sizing off this never sizes\noff a paper gain.")));
         }
         lines.push(line("Cross maintenance margin", marks.cross_maintenance, None));
         if available <= 0 && has_positions {
@@ -1324,30 +1315,16 @@ impl Parsec {
 
     fn leg_row(&self, is_tp: bool, coin: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         let leg = if is_tp { &self.panels.tp } else { &self.panels.sl };
-        let (unit_menu, size_menu) = (Popup::LegUnit(is_tp), Popup::LegSizeUnit(is_tp));
-        let open = self.open;
-        let units = [("Price", false), ("%", true)].map(|(label, pct)| {
-            menu_item(SharedString::from(format!("leg-unit-{is_tp}-{pct}")), label, leg.pct == pct).on_click(cx.listener(move |this, _, _, cx| {
-                this.open = None;
-                this.switch_leg_unit(is_tp, pct, cx);
-                cx.notify();
-            }))
-        });
-        let size_units = [("%".to_string(), false), (coin.to_string(), true)].map(|(label, coin_unit)| {
-            menu_item(SharedString::from(format!("leg-size-{is_tp}-{coin_unit}")), label, leg.sz_coin == coin_unit).on_click(cx.listener(move |this, _, _, cx| {
-                this.open = None;
-                this.switch_leg_size_unit(is_tp, coin_unit, cx);
-                cx.notify();
-            }))
-        });
-        let price_unit = div()
-            .flex_none()
-            .child(suffix(SharedString::from(format!("leg-unit-{is_tp}")), if leg.pct { "%" } else { "Price" }, open == Some(unit_menu)).on_click(cx.listener(move |this, _, w, cx| this.toggle(unit_menu, w, cx))))
-            .when(open == Some(unit_menu), |d| d.child(popup(div().w(px(110.)).on_mouse_down_out(Self::dismiss(cx)).children(units))));
-        let size_unit = div()
-            .flex_none()
-            .child(suffix(SharedString::from(format!("leg-size-{is_tp}")), if leg.sz_coin { coin.to_string() } else { "%".to_string() }, open == Some(size_menu)).on_click(cx.listener(move |this, _, w, cx| this.toggle(size_menu, w, cx))))
-            .when(open == Some(size_menu), |d| d.child(popup(div().w(px(110.)).on_mouse_down_out(Self::dismiss(cx)).children(size_units))));
+        let (pct, sz_coin) = (leg.pct, leg.sz_coin);
+        let price_unit = trigger_unit(SharedString::from(format!("leg-unit-{is_tp}")), pct, cx.listener(move |this, _, _, cx| {
+            this.switch_leg_unit(is_tp, !pct, cx);
+            cx.notify();
+        }));
+        let (shown, other) = if sz_coin { (coin, "%") } else { ("%", coin) };
+        let size_unit = div().flex_none().child(flip(SharedString::from(format!("leg-size-{is_tp}")), shown.to_string(), other, sz_coin).on_click(cx.listener(move |this, _, _, cx| {
+            this.switch_leg_size_unit(is_tp, !sz_coin, cx);
+            cx.notify();
+        })));
         div()
             .flex()
             .gap(px(8.))

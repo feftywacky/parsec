@@ -31,6 +31,7 @@ icons! {
     STAR: "icons/star.svg",
     STAR_FILLED: "icons/star-filled.svg",
     SUN: "icons/sun.svg",
+    SWAP: "icons/swap.svg",
     WALLET: "icons/wallet.svg",
     WITHDRAW: "icons/withdraw.svg",
 }

@@ -49,14 +49,7 @@ const PANEL_INSET: f32 = 18.;
 pub enum Popup {
     Coin,
     Step,
-    BookUnit,
     PaneCoin(usize),
-    SizeUnit,
-    TpUnit,
-    SlUnit,
-    LegUnit(bool),
-    LegSizeUnit(bool),
-    MarginMode,
     Interval,
     Wallet,
 }

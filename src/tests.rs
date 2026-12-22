@@ -500,3 +500,85 @@ fn a_refused_deposit_says_nothing_was_sent() {
     assert_eq!(try_deposit(&chain, 200_000).unwrap_err(), "Circle quotes a 0.2 USDC fee for this deposit, so nothing was sent.");
     assert_eq!(seen.lock().unwrap().iter().filter(|(method, _)| method == "eth_sendRawTransaction").count(), 1);
 }
+
+fn asset_data(leverage: u32, max: [&str; 2], available: [&str; 2], mark: &str) -> wire::AssetData {
+    serde_json::from_value(json!({
+        "user": "0x0", "coin": "BTC", "leverage": {"type": "cross", "value": leverage},
+        "maxTradeSzs": max, "availableToTrade": available, "markPx": mark
+    }))
+    .unwrap()
+}
+
+fn account_model(name: &str, pooled: bool, value: &str, used: &str, withdrawable: &str, spot: [&str; 2]) -> Model {
+    let missing = std::env::temp_dir().join(format!("parsec-test-{name}-{}", std::process::id())).join("keystore-testnet.json");
+    let mut m = Model::new(Venue::offline(false), missing);
+    let summary = json!({"accountValue": value, "totalMarginUsed": used, "totalNtlPos": "0", "totalRawUsd": value});
+    m.coin = "BTC".into();
+    m.account = Some(
+        serde_json::from_value(json!({
+            "marginSummary": summary, "crossMarginSummary": summary, "crossMaintenanceMarginUsed": "0",
+            "withdrawable": withdrawable, "assetPositions": [], "time": 5
+        }))
+        .unwrap(),
+    );
+    m.spot = Some((num::input(spot[0]).unwrap(), num::input(spot[1]).unwrap()));
+    m.pooled = Some(pooled);
+    m
+}
+
+#[test]
+fn a_full_size_order_fits_what_the_venue_makes_available_on_every_account_type() {
+    let cases = [
+        ("disabled", false, ["31410.916727", "180.444", "31230.472727"], ["0", "0"], asset_data(10, ["7.00302", "6.92302"], ["31591.323522", "31230.435522"], "45111.0")),
+        ("default", false, ["42989.504524", "3402.627084", "38412.037312"], ["26338.159727", "2561.404767"], asset_data(40, ["35.11949", "35.09965"], ["39603.370885", "39580.997813"], "45107.0")),
+        ("unified", true, ["193.873932", "48.51688", "0"], ["241.564145", "194.067522"], asset_data(40, ["0.17117", "0.25721"], ["193.041246", "290.075007"], "45111.0")),
+        ("unified-idle", true, ["903.57539", "399.905195", "0"], ["903.57539", "903.57539"], asset_data(25, ["0.27915", "0.50081"], ["503.664762", "903.601466"], "45107.0")),
+        ("portfolio", true, ["13051.132408", "13044.870397", "6.262011"], ["18774.6921", "13039.013952"], asset_data(10, ["4.17891", "1.27157"], ["18849.809337", "5735.670799"], "45107.0")),
+    ];
+    let taker = 45_000;
+    for (name, pooled, [value, used, withdrawable], spot, data) in cases {
+        let mut m = account_model(name, pooled, value, used, withdrawable, spot);
+        m.apply(Event::AssetData { coin: "BTC".into(), data: data.clone() });
+        assert_eq!(m.free_collateral(), data.available_to_trade[0].min(data.available_to_trade[1]), "{name}");
+        let lev = data.leverage.value;
+        for is_buy in [true, false] {
+            let largest = data.largest_order(is_buy, lev, None);
+            assert_eq!(largest, data.max_trade_szs[!is_buy as usize], "{name}");
+            let full = num::round_sz(crate::model::leaving_room_for_fee(largest, lev, taker), 5);
+            let cost = |sz: i64| {
+                let value = num::notional(data.mark_px, sz);
+                crate::model::initial_margin(value, lev) + crate::model::fee_estimate(value, taker)
+            };
+            assert!(full > 0 && full <= largest, "{name}: a full size order is never blocked");
+            assert!(cost(full) <= data.available(is_buy), "{name}: margin and fee fit");
+            assert!(cost(full + 2 * SCALE / 100_000) > data.available(is_buy), "{name}: nothing is left unused");
+        }
+    }
+}
+
+#[test]
+fn the_largest_order_follows_the_venue_cap_the_leverage_and_a_resting_price() {
+    let capped = asset_data(40, ["3305.09119", "3325.57366"], ["5895273.217252", "5918369.773502"], "45105.0");
+    assert_eq!(capped.largest_order(true, 40, None), num::input("3305.09119").unwrap());
+
+    let data = asset_data(10, ["2", "2"], ["10000", "10000"], "50000");
+    assert_eq!(data.largest_order(true, 20, None), 4 * SCALE);
+    assert_eq!(data.largest_order(true, 5, None), SCALE);
+    assert_eq!(data.largest_order(false, 10, Some(100_000 * SCALE)), SCALE);
+    assert_eq!(data.largest_order(true, 10, Some(25_000 * SCALE)), 2 * SCALE);
+    assert_eq!(data.largest_order(true, 10, Some(0)), 2 * SCALE);
+
+    let broke = asset_data(10, ["0", "0"], ["-3.5", "0"], "50000");
+    assert_eq!((broke.available(true), broke.largest_order(true, 20, None)), (0, 0));
+}
+
+#[test]
+fn spot_usdc_backs_perps_only_on_accounts_with_one_shared_balance() {
+    for (pooled, cash) in [(false, 10), (true, 100)] {
+        let mut m = account_model(if pooled { "shared" } else { "separate" }, pooled, "10", "0", "10", ["100", "0"]);
+        assert_eq!(m.free_collateral(), cash * SCALE);
+        assert_eq!(m.cash_collateral(), cash * SCALE);
+        m.apply(Event::AssetData { coin: "ETH".into(), data: asset_data(10, ["1", "1"], ["7", "7"], "50000") });
+        assert_eq!(m.free_collateral(), cash * SCALE, "another coin's figures are not used");
+    }
+}

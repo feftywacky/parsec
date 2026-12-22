@@ -257,6 +257,22 @@ pub fn qty_from_notional(value: i64, px: i64) -> i64 {
     if value <= 0 || px <= 0 { 0 } else { mul_div(value, SCALE, px) }
 }
 
+impl AssetData {
+    pub fn available(&self, is_buy: bool) -> i64 {
+        self.available_to_trade[!is_buy as usize].max(0)
+    }
+
+    pub fn largest_order(&self, is_buy: bool, leverage: u32, rests_at: Option<i64>) -> i64 {
+        let affordable = |px: i64| if px > 0 { mul_div(self.available(is_buy), leverage as i64 * SCALE, px) } else { 0 };
+        let max = if leverage == self.leverage.value { self.max_trade_szs[!is_buy as usize] } else { affordable(self.mark_px) };
+        rests_at.filter(|px| *px > self.mark_px).map_or(max, |px| max.min(affordable(px)))
+    }
+}
+
+pub fn leaving_room_for_fee(size: i64, leverage: u32, fee_rate: i64) -> i64 {
+    mul_div(size, SCALE, SCALE + leverage as i64 * fee_rate.max(0))
+}
+
 pub fn maintenance_rate(max_leverage: u32) -> i64 {
     if max_leverage == 0 { 0 } else { SCALE / (2 * max_leverage as i64) }
 }
@@ -1063,19 +1079,21 @@ impl Model {
     }
 
     fn undeployed(&self, account_value: i64) -> i64 {
-        self.spot.map_or(0, |(total, _)| (total - account_value).max(0))
+        self.spot.filter(|_| self.pooled == Some(true)).map_or(0, |(total, _)| (total - account_value).max(0))
     }
 
-    pub fn free_collateral(&self, withdrawable: i64) -> i64 {
-        let Some(a) = &self.account else { return 0 };
-        withdrawable.max(0) + self.undeployed(a.margin_summary.account_value)
+    pub fn free_collateral(&self) -> i64 {
+        match self.asset_data.as_ref().filter(|(coin, _)| *coin == self.coin) {
+            Some((_, data)) => data.available(true).min(data.available(false)),
+            None => self.withdrawable().unwrap_or(0),
+        }
     }
 
-    pub fn cash_collateral(&self, free: i64) -> i64 {
+    pub fn cash_collateral(&self) -> i64 {
         let Some(a) = &self.account else { return 0 };
         let (unrealized, cost): (i64, i64) = self.positions().map(|p| (p.unrealized_pnl, cost_basis(p))).fold((0, 0), |s, x| (s.0 + x.0, s.1 + x.1));
         let value = a.margin_summary.account_value;
-        (self.undeployed(value) + (value - unrealized) - cost).min(free).max(0)
+        (self.undeployed(value) + (value - unrealized) - cost).min(self.free_collateral()).max(0)
     }
 
     pub fn realized_total(&self) -> Realized {

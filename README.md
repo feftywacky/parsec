@@ -8,6 +8,8 @@
 
 <p align="center">
   <img src="assets/parsec.png" alt="Parsec">
+  <br>
+  <sub>Shown with a demo account.</sub>
 </p>
 
 Parsec is written in Rust with [GPUI](https://www.gpui.rs), so it runs as a native app
@@ -30,8 +32,9 @@ To install it as an app with its icon, run `scripts/bundle-macos.sh`. It builds
 
 - Candles from 1 second to 1 week, with volume, a measuring tool and up to four charts side
   by side.
-- Order book, trades, and market or limit orders with take profit and stop loss. Margin mode
-  and leverage sit at the top of the order panel.
+- Order book, trades, and market or limit orders with take profit and stop loss.
+- Order sizes in USDC by default, with one click to switch to the coin. Cross or isolated
+  margin and leverage sit at the top of the order panel.
 - A ticker with your favorite coins and their 24h change. Star a coin to add it.
 - Deposits and withdrawals between your Arbitrum wallet and Hyperliquid.
 - Dark and light mode, switched from the top bar.

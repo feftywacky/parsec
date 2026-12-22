@@ -3,9 +3,9 @@ use super::icons;
 use super::input::{InputEvent, TextInput};
 use super::theme::*;
 use super::widgets::*;
-use super::{Drag, Parsec, Popup};
+use super::{Drag, Parsec};
 use crate::model::{
-    self, Model, blended_entry, estimated_liquidation, fee_estimate, initial_margin, maintenance_margin,
+    self, Model, blended_entry, estimated_liquidation, fee_estimate, initial_margin, leaving_room_for_fee, maintenance_margin,
     maintenance_rate, qty_from_notional, stop_beyond_liquidation, sweep,
 };
 use crate::num::{self, SCALE, SLIPPAGE_BPS, notional};
@@ -200,7 +200,7 @@ impl Ticket {
             px_value: 0,
             sz_value: 0,
             size: SizeIntent::default(),
-            size_in_usd: false,
+            size_in_usd: true,
             pct_slider: 0,
             is_buy: true,
             market: false,
@@ -275,11 +275,13 @@ impl Ticket {
         }
         self.size_in_usd = usd;
         if usd && self.size.by == SizeBy::Coins {
-            self.size = SizeIntent { by: SizeBy::Usd, usd: notional(entry_ref, self.sz_value), ..self.size };
+            let typed_before = num::round_sz(qty_from_notional(self.size.usd, entry_ref), szd) == num::round_sz(self.sz_value, szd);
+            let usd = if typed_before { self.size.usd } else { notional(entry_ref, self.sz_value) };
+            self.size = SizeIntent { by: SizeBy::Usd, usd, ..self.size };
         } else if !usd && self.size.by == SizeBy::Usd {
             self.size = SizeIntent { by: SizeBy::Coins, coins: self.sz_value, ..self.size };
         }
-        let text = self.size_text(entry_ref, szd);
+        let text = if self.size.by == SizeBy::Usd && self.sz_value > 0 { usd_plain(self.size.usd) } else { self.size_text(entry_ref, szd) };
         self.sz.update(cx, |input, cx| input.set(&text, cx));
     }
 
@@ -414,7 +416,6 @@ impl Parsec {
         };
         let (asset, szd, max_lev, only_isolated) = info;
         let max_lev = if max_lev > 0 { max_lev } else { 50 };
-        let open = self.open;
         let m = &self.m;
         let t = &mut self.ticket;
         let position = m.position(&coin).cloned();
@@ -470,8 +471,13 @@ impl Parsec {
             entry_ref = sizing_ref;
         }
 
-        let max_qty = asset_data.as_ref().map_or(0, |d| d.max_trade_szs[if is_buy { 0 } else { 1 }]);
-        let available_margin = m.marks().map_or(0, |mk| m.free_collateral(mk.withdrawable));
+        let available_margin = asset_data.as_ref().map_or_else(|| m.free_collateral(), |d| d.available(is_buy));
+        let limit_px = num::passive_px(t.px_value, is_buy, szd);
+        let limit_crosses = !t.market && limit_px > 0 && ((is_buy && ask > 0 && limit_px >= ask) || (!is_buy && bid > 0 && limit_px <= bid));
+        let fee_taker = t.market || limit_crosses;
+        let fee_rate = m.fees.map_or(0, |f| if fee_taker { f.taker } else { f.maker });
+        let largest = asset_data.as_ref().map_or(0, |d| d.largest_order(is_buy, t.leverage, (!fee_taker).then_some(limit_px)));
+        let max_qty = num::round_sz(leaving_room_for_fee(largest, t.leverage, fee_rate), szd);
         let mut pct_ceiling = max_qty;
         if !sizing_ready && account && sizing_ref > 0 {
             pct_ceiling = (available_margin as i128 * t.leverage as i128 * SCALE as i128 / sizing_ref as i128).max(0) as i64;
@@ -493,8 +499,7 @@ impl Parsec {
         let (final_px, signed_px, have_price) = if t.market {
             if reference > 0 { (num::passive_px(reference, is_buy, szd), num::marketable_px(reference, is_buy, szd), true) } else { (0, 0, false) }
         } else {
-            let p = num::passive_px(t.px_value, is_buy, szd);
-            (p, p, p > 0)
+            (limit_px, limit_px, limit_px > 0)
         };
 
         let preview_sz = num::round_sz(t.sz_value, szd);
@@ -510,7 +515,6 @@ impl Parsec {
 
         let final_sz = num::round_sz(t.sz_value, szd);
         let order_value = if have_price { notional(final_px, final_sz) } else { 0 };
-        let limit_crosses = !t.market && have_price && ((is_buy && ask > 0 && final_px >= ask) || (!is_buy && bid > 0 && final_px <= bid));
         if !t.px.read(cx).is_focused(window) && !t.market && have_price && t.px_value > 0 {
             t.px_value = final_px;
             let text = num::px(final_px, szd);
@@ -554,9 +558,7 @@ impl Parsec {
         }
 
         let available_mark = asset_data.as_ref().map(|d| d.mark_px).filter(|p| *p > 0).unwrap_or(ctx_mark);
-        let fee_taker = t.market || limit_crosses;
         let fee_ready = account && m.fees.is_some();
-        let fee_rate = m.fees.map_or(0, |f| if fee_taker { f.taker } else { f.maker });
         let est_fee = if fee_ready { fee_estimate(order_value, fee_rate) } else { 0 };
 
         let existing = position.as_ref().map_or(0, |p| p.szi);
@@ -570,10 +572,10 @@ impl Parsec {
                 preview_entry = p.entry_px;
             }
         }
+        let mark_px = if available_mark > 0 { available_mark } else { final_px };
+        let only_reduces = existing != 0 && (existing > 0) != is_buy && final_sz <= existing.abs();
         let mut margin_required = 0;
         if !t.reduce_only && final_sz > 0 {
-            let mark_px = if available_mark > 0 { available_mark } else { final_px };
-            let only_reduces = existing != 0 && (existing > 0) != (signed_order > 0) && final_sz <= existing.abs();
             margin_required = if !(t.market || limit_crosses) {
                 if only_reduces { 0 } else { initial_margin(notional(final_px, final_sz), t.leverage) }
             } else {
@@ -618,9 +620,8 @@ impl Parsec {
         let signed_in = m.session.is_some();
         let m_locked = m.keystore_header.is_some();
         let data_loading = account && !sizing_ready && !t.reduce_only;
-        let margin_and_fee = if margin_required > 0 { margin_required + est_fee } else { 0 };
-        let available_blocked = account && !t.reduce_only && have_price && margin_required > 0 && margin_and_fee > available_margin;
-        let max_blocked = sizing_ready && !t.reduce_only && max_qty > 0 && final_sz > max_qty;
+        let too_large = sizing_ready && !t.reduce_only && !only_reduces && have_price && final_sz > largest;
+        let shortfall = initial_margin(notional(if fee_taker { mark_px } else { final_px.max(mark_px) }, final_sz), t.leverage) - available_margin;
         let (blocked, blocked_color) = if !account {
             ((if signed_in { "Loading the account -- orders paused." } else { "" }).to_string(), pal().warn)
         } else if data_loading {
@@ -629,10 +630,10 @@ impl Parsec {
             ((if t.market { "Waiting for a quote." } else { "Enter a price." }).to_string(), pal().muted)
         } else if final_sz <= 0 {
             ("Enter a size.".to_string(), pal().muted)
-        } else if available_blocked {
-            (format!("Needs {} more margin than is available.", num::usd(margin_and_fee - available_margin)), pal().ask)
-        } else if max_blocked {
-            let excess = final_sz - max_qty;
+        } else if too_large && shortfall >= SCALE / 100 {
+            (format!("Needs {} more margin than is available.", num::usd(shortfall)), pal().ask)
+        } else if too_large {
+            let excess = final_sz - largest;
             (format!("Over the maximum order size by {} ({}).", num::qty(excess, szd), num::usd(notional(final_px, excess))), pal().ask)
         } else if tpsl_blocked {
             let which = if tp_leg.present && !tp_leg.valid { "take profit" } else { "stop loss" };
@@ -640,7 +641,7 @@ impl Parsec {
         } else {
             (String::new(), pal().muted)
         };
-        let submit_blocked = !have_price || final_sz <= 0 || !account || data_loading || available_blocked || max_blocked || tpsl_blocked;
+        let submit_blocked = !have_price || final_sz <= 0 || !account || data_loading || too_large || tpsl_blocked;
         let note = t.note.clone().filter(|(_, _, at)| now_ms().saturating_sub(*at) <= 6_000);
         let submission = Submission {
             asset,
@@ -657,11 +658,9 @@ impl Parsec {
 
         let mid_enabled = mid > 0;
         let usd_unit = t.size_in_usd;
-        let unit_label: SharedString = if usd_unit { "USDC".into() } else { coin.clone().into() };
-        let coin_unit_label = coin.clone();
+        let (unit_label, other_unit) = if usd_unit { ("USDC".to_string(), coin.clone()) } else { (coin.clone(), "USDC".to_string()) };
 
         let leg_block = |input: &Entity<TextInput>, is_tp: bool, pct_unit: bool, leg: &TicketLeg, leverage: u32, window: &Window, cx: &mut Context<Self>| {
-            let menu = if is_tp { Popup::TpUnit } else { Popup::SlUnit };
             let rewrite = leg.valid.then(|| (num::px(leg.trigger, szd), pct_text(leg.pct)));
             let hint = if leg.valid {
                 let color = if leg.pnl >= 0 { pal().bid } else { pal().ask };
@@ -678,37 +677,30 @@ impl Parsec {
             } else {
                 txt("", pal().muted)
             };
-            let options = [("price", false), ("%", true)].map(|(label, pct)| {
-                let (input, rewrite) = (input.clone(), rewrite.clone());
-                menu_item(SharedString::from(format!("leg-{is_tp}-{pct}")), label, pct == pct_unit).on_click(cx.listener(move |this, _, _, cx| {
-                    this.open = None;
-                    let flag = if is_tp { &mut this.ticket.tp_pct } else { &mut this.ticket.sl_pct };
-                    if *flag != pct {
-                        *flag = pct;
-                        if let Some((price, percent)) = &rewrite {
-                            let text = if pct { percent.clone() } else { price.clone() };
-                            input.update(cx, |i, cx| i.set(&text, cx));
-                        }
-                    }
-                    cx.notify();
-                }))
-            });
-            let unit = div()
-                .flex_none()
-                .child(suffix(SharedString::from(format!("unit-{is_tp}")), if pct_unit { "%" } else { "Price" }, open == Some(menu)).on_click(cx.listener(move |this, _, w, cx| this.toggle(menu, w, cx))))
-                .when(open == Some(menu), |d| d.child(popup(div().w(px(110.)).on_mouse_down_out(Self::dismiss(cx)).children(options))));
+            let target = input.clone();
+            let unit = trigger_unit(SharedString::from(format!("unit-{is_tp}")), pct_unit, cx.listener(move |this, _, _, cx| {
+                let flag = if is_tp { &mut this.ticket.tp_pct } else { &mut this.ticket.sl_pct };
+                *flag = !pct_unit;
+                if let Some((price, percent)) = &rewrite {
+                    let text = if pct_unit { price } else { percent };
+                    target.update(cx, |i, cx| i.set(text, cx));
+                }
+                cx.notify();
+            }));
             div()
                 .flex()
                 .flex_col()
                 .child(field(if is_tp { "Take profit" } else { "Stop loss" }, input, window, cx).child(unit))
-                .child(hint.h(px(HINT)).flex_none().text_size(px(SMALL)).truncate())
+                .when(leg.present, |d| d.child(hint.h(px(HINT)).flex_none().text_size(px(SMALL)).truncate()))
         };
         let tp_block = leg_block(&t.tp, true, t.tp_pct, &tp_leg, t.leverage, window, cx);
         let sl_block = leg_block(&t.sl, false, t.sl_pct, &sl_leg, t.leverage, window, cx);
         let (tpsl_open, tpsl_limit) = (t.tpsl, t.tpsl_limit);
+        let hints = tp_leg.present as u8 + sl_leg.present as u8;
         let legs = div()
             .flex()
             .flex_col()
+            .gap(px(8.))
             .child(tp_block)
             .child(sl_block)
             .child(
@@ -720,7 +712,7 @@ impl Parsec {
                     }))
                     .tooltip(tip("On: each leg rests a limit order at its trigger price once\ntriggered (no slippage, may not fill on a gap).\nOff: each leg fires a market order.")),
             );
-        let legs = unfold("ticket-legs", 2. * (FIELD + HINT) + 20., 12., tpsl_open, legs);
+        let legs = unfold("ticket-legs", 2. * FIELD + HINT * hints as f32 + 20. + 2. * 8., 12., tpsl_open, legs);
 
         let summary = {
             let mut rows = vec![
@@ -744,13 +736,19 @@ impl Parsec {
         let max_size = {
             let includes_close = existing != 0 && (existing > 0) != is_buy;
             let help = format!(
-                "The largest {} at {}x: {} at the mark.{}",
+                "The largest {} at {}x: {} {coin}, worth {} at the mark.{}",
                 if is_buy { "long" } else { "short" },
                 t.leverage,
+                num::qty(max_qty, szd),
                 num::usd(if available_mark > 0 { notional(available_mark, max_qty) } else { 0 }),
                 if includes_close { "\nIncludes closing the open position: this size flattens it\nand opens the other way with the margin that frees up." } else { "" }
             );
-            let shown = if max_qty > 0 { format!("Max {} {coin}", num::qty(max_qty, szd)) } else { "Max --".into() };
+            let worth = notional(entry_ref, max_qty);
+            let shown = match (max_qty > 0 && worth > 0, usd_unit) {
+                (false, _) => "Max --".into(),
+                (true, true) => format!("Max {}", num::usd(worth - worth % (SCALE / 100))),
+                (true, false) => format!("Max {} {coin}", num::qty(max_qty, szd)),
+            };
             div().id("max").child(txt(shown, pal().muted)).when(max_qty > 0, |d| d.tooltip(tip(help)))
         };
         let figure = |label: &'static str, value: String, color: Rgba| div().flex_1().min_w_0().overflow_hidden().child(txt(label, pal().muted).text_size(px(SMALL))).child(txt(value, color));
@@ -773,7 +771,7 @@ impl Parsec {
                 .child(
                     div()
                         .id("cash")
-                        .child(kv("Cash", num::usd(m.cash_collateral(available_margin)), pal().text))
+                        .child(kv("Cash", num::usd(m.cash_collateral()), pal().text))
                         .tooltip(tip("Available margin with open P&L stripped out: what would still be\nfree to trade if every open position were marked back to its entry.\n\"Available\" is what the venue will let an order through on;\nthis one is the money that is really in the account.")),
                 )
                 .child(
@@ -810,25 +808,22 @@ impl Parsec {
         };
         let pct_bounds = self.pct_bounds.clone();
         let t = &self.ticket;
-        let (cross, mode_open) = (t.cross, open == Some(Popup::MarginMode));
-        let margin_mode = div()
-            .flex_none()
-            .child(
-                dropdown("margin-mode", if cross { "Cross" } else { "Isolated" }, mode_open)
-                    .tone(Tone::Bare)
-                    .enabled(!only_isolated)
-                    .tooltip(if only_isolated { "This market only allows isolated margin." } else { "Cross shares the whole account as margin. Isolated risks only what one position posts." })
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::MarginMode, w, cx))),
-            )
-            .when(mode_open, |d| {
-                d.child(popup(div().w(px(150.)).on_mouse_down_out(Self::dismiss(cx)).children([("Cross", true), ("Isolated", false)].map(|(label, to_cross)| {
-                    menu_item(label, label, cross == to_cross).on_click(cx.listener(move |this, _, _, cx| {
-                        this.open = None;
-                        this.ticket.set_margin_mode(to_cross, &this.m);
-                        cx.notify();
-                    }))
-                }))))
-            });
+        let cross = t.cross;
+        let (mode, other_mode) = if cross { ("Cross", "Isolated") } else { ("Isolated", "Cross") };
+        let margin_mode = flip("margin-mode", mode, other_mode, !cross)
+            .height(CONTROL)
+            .enabled(!only_isolated)
+            .tooltip(if only_isolated {
+                "This market only allows isolated margin."
+            } else if cross {
+                "Cross shares the whole account as margin.\nClick for Isolated, which risks only what one position posts."
+            } else {
+                "Isolated risks only what one position posts.\nClick for Cross, which shares the whole account as margin."
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.ticket.set_margin_mode(!cross, &this.m);
+                cx.notify();
+            }));
         let leverage = button("ticket-leverage", format!("{}x", t.leverage), true)
             .active(true)
             .width(48.)
@@ -844,18 +839,10 @@ impl Parsec {
             }
             cx.notify();
         }));
-        let size_unit = div()
-            .flex_none()
-            .child(suffix("size-unit", unit_label, open == Some(Popup::SizeUnit)).text(SMALL).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::SizeUnit, w, cx))))
-            .when(open == Some(Popup::SizeUnit), |d| {
-                d.child(popup(div().w(px(130.)).on_mouse_down_out(Self::dismiss(cx)).children([(coin_unit_label, false), ("USDC".to_string(), true)].map(|(label, usd)| {
-                    menu_item(SharedString::from(format!("size-unit-{usd}")), label, usd == usd_unit).on_click(cx.listener(move |this, _, _, cx| {
-                        this.open = None;
-                        this.ticket.set_size_unit(usd, entry_ref, szd, cx);
-                        cx.notify();
-                    }))
-                }))))
-            });
+        let size_unit = flip("size-unit", unit_label, &other_unit, !usd_unit).text(SMALL).on_click(cx.listener(move |this, _, _, cx| {
+            this.ticket.set_size_unit(!usd_unit, entry_ref, szd, cx);
+            cx.notify();
+        }));
         let submit = if signed_in {
             button("submit", format!("{} {coin}", if is_buy { "Long" } else { "Short" }), !submit_blocked)
                 .tone(if is_buy { Tone::Buy } else { Tone::Sell })

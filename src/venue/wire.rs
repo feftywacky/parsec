@@ -457,6 +457,8 @@ pub struct AssetData {
     pub leverage: Leverage,
     #[serde(deserialize_with = "dec2")]
     pub max_trade_szs: [i64; 2],
+    #[serde(deserialize_with = "dec2")]
+    pub available_to_trade: [i64; 2],
     #[serde(deserialize_with = "dec")]
     pub mark_px: i64,
 }

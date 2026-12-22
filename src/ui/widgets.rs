@@ -69,7 +69,7 @@ pub struct Button {
     id: ElementId,
     label: Option<SharedString>,
     lead: Option<&'static str>,
-    chevron: Option<bool>,
+    trail: Option<(&'static str, bool)>,
     tone: Tone,
     height: f32,
     width: Option<f32>,
@@ -87,7 +87,7 @@ impl Button {
             id: id.into(),
             label,
             lead: None,
-            chevron: None,
+            trail: None,
             tone: Tone::Neutral,
             height: CONTROL,
             width: None,
@@ -153,8 +153,8 @@ impl RenderOnce for Button {
         let mark = if quiet { pal().muted } else { ink };
         let dim = !self.enabled && !self.tone.solid();
         let pad = if !self.tone.boxed() { 4. } else if self.height < 24. { 8. } else { 12. };
-        let chevron = self.chevron.map(|open| {
-            icon(icons::CHEVRON, 11., mark).with_spring(sub(&id, "turn"), glide(open), |svg, turn| {
+        let trail = self.trail.map(|(path, turned)| {
+            icon(path, 11., mark).with_spring(sub(&id, "turn"), glide(turned), |svg, turn| {
                 svg.with_transformation(Transformation::rotate(radians(std::f32::consts::PI * turn.0)))
             })
         });
@@ -178,7 +178,7 @@ impl RenderOnce for Button {
             .when(dim, |d| d.opacity(0.45))
             .children(self.lead.map(|path| icon(path, if square { 15. } else { 13. }, mark)))
             .children(self.label.map(|label| div().min_w_0().overflow_hidden().relative().top(px(nudge)).child(label)))
-            .children(chevron)
+            .children(trail)
             .on_hover(move |over, _, cx| {
                 hovered.update(cx, |state, cx| {
                     *state = *over;
@@ -208,7 +208,7 @@ pub fn icon_button(id: impl Into<ElementId>, path: &'static str) -> Button {
 }
 
 pub fn dropdown(id: impl Into<ElementId>, label: impl Into<SharedString>, open: bool) -> Button {
-    Button { chevron: Some(open), ..button(id, label, true) }
+    Button { trail: Some((icons::CHEVRON, open)), ..button(id, label, true) }
 }
 
 pub fn segmented<F, L>(id: &'static str, labels: Vec<SharedString>, selected: Option<usize>, tints: Option<(Rgba, Rgba)>, height: f32, on_select: F) -> impl IntoElement
@@ -380,6 +380,15 @@ pub fn tile(label: impl Into<SharedString>, input: &Entity<TextInput>, action: i
 
 pub fn suffix(id: impl Into<ElementId>, label: impl Into<SharedString>, open: bool) -> Button {
     dropdown(id, label, open).tone(Tone::Bare).height(20.)
+}
+
+pub fn flip(id: impl Into<ElementId>, shown: impl Into<SharedString>, other: &str, turned: bool) -> Button {
+    Button { trail: Some((icons::SWAP, turned)), ..button(id, shown, true) }.tone(Tone::Bare).height(20.).tooltip(format!("Switch to {other}"))
+}
+
+pub fn trigger_unit(id: impl Into<ElementId>, pct: bool, click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Div {
+    let (shown, other) = if pct { ("%", "price") } else { ("Price", "%") };
+    div().w(px(56.)).flex_none().flex().justify_end().child(flip(id, shown, other, pct).on_click(click))
 }
 
 pub fn unfold(id: &'static str, height: f32, gap: f32, open: bool, child: impl IntoElement) -> impl IntoElement {
