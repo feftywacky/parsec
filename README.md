@@ -26,15 +26,35 @@ cargo run --release -- --testnet
 To install it as an app with its icon, run `scripts/bundle-macos.sh`. It builds
 `/Applications/Parsec.app`, which you can keep in the Dock.
 
+## What's inside
+
+- Candles from 1 second to 1 week, with volume, a measuring tool and up to four charts side
+  by side.
+- Order book, trades, and market or limit orders with take profit and stop loss. Margin mode
+  and leverage sit at the top of the order panel.
+- A ticker with your favorite coins and their 24h change. Star a coin to add it.
+- Deposits and withdrawals between your Arbitrum wallet and Hyperliquid.
+- Dark and light mode, switched from the top bar.
+
 ## Your keys
 
 On first launch you paste your wallet key once. Parsec uses it to approve a fresh agent
 wallet, then forgets it. Only the agent key is saved, encrypted with your passphrase, in
 `~/.parsec`.
 
+The agent can trade but can't move money out. Each deposit or withdrawal asks for your wallet
+key again, signs that one transfer with it, and wipes it.
+
+## Deposits and withdrawals
+
+- **Deposit** sends native USDC from Arbitrum through Circle's CCTP. Circle keeps 0.20 USDC,
+  and you need a little ETH on Arbitrum for gas.
+- **Withdraw** sends USDC back to the same wallet on Arbitrum in about 5 minutes. Hyperliquid
+  charges $1.
+
 ## Notes
 
-- Perps only for now. USDC moves between Arbitrum and Hyperliquid from inside the app.
+- Perps only for now.
 - It's the same account you see on the Hyperliquid site. Orders placed in one show up in
   the other, and they stay open after you close Parsec.
 - `--keystore=PATH` points at a different keystore.
