@@ -15,7 +15,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sign::{Session, SignatureWire, SignedAction};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use wire::*;
@@ -38,6 +39,7 @@ pub enum Event {
     Bbo { coin: String, time: u64, bid: Option<Level>, ask: Option<Level> },
     Trades(Vec<Trade>),
     Ctx { coin: String, ctx: AssetCtx },
+    Contexts(Vec<AssetCtx>),
     Candles { coin: String, interval: String, candles: Vec<Candle>, snapshot: bool },
     Account(Clearinghouse),
     Spot { total: i64, hold: i64 },
@@ -60,6 +62,16 @@ pub enum Event {
     SetupFailed(String),
     Transfer(Progress),
     Arbitrum { usdc: i64, wei: u128 },
+}
+
+impl Event {
+    pub fn is_account(&self) -> bool {
+        use Event::*;
+        matches!(
+            self,
+            Account(_) | Spot { .. } | AssetData { .. } | Fees(_) | RateBudget(_) | OpenOrders(_) | OrderUpdates(_) | History(_) | Fills(_) | Funding(_) | Conn { user: true, .. } | Arbitrum { .. }
+        )
+    }
 }
 
 pub enum Progress {
@@ -127,6 +139,9 @@ pub struct Venue {
     http: reqwest::Client,
     tx: UnboundedSender<Event>,
     market: UnboundedSender<ws::Command>,
+    watcher: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    epoch: u64,
+    live_epoch: Arc<AtomicU64>,
 }
 
 impl Venue {
@@ -160,7 +175,8 @@ impl Venue {
             .expect("the HTTP client builds");
         let (tx, rx) = mpsc::unbounded_channel();
         let (market, commands) = mpsc::unbounded_channel();
-        (Self { mainnet, handle: runtime.handle().clone(), http, tx, market }, rx, commands)
+        let venue = Self { mainnet, handle: runtime.handle().clone(), http, tx, market, watcher: Arc::default(), epoch: 0, live_epoch: Arc::default() };
+        (venue, rx, commands)
     }
 
     pub fn subscribe(&self, payload: Value) {
@@ -172,7 +188,23 @@ impl Venue {
     }
 
     pub fn watch_account(&self, master: String) {
-        self.handle.spawn(ws::user(self.clone(), master));
+        let task = self.handle.spawn(ws::user(self.clone(), master));
+        if let Some(old) = self.watcher.lock().unwrap().replace(task.abort_handle()) {
+            old.abort();
+        }
+    }
+
+    pub fn forget_account(&mut self) {
+        if let Some(task) = self.watcher.lock().unwrap().take() {
+            task.abort();
+        }
+        self.epoch = self.live_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+    }
+
+    fn send_account(&self, event: Event) {
+        if self.epoch == self.live_epoch.load(Ordering::Relaxed) {
+            self.send(event);
+        }
     }
 
     fn send(&self, event: Event) {
@@ -217,15 +249,18 @@ impl Venue {
 
     pub fn fetch(&self, what: Fetch) {
         let venue = self.clone();
+        let public = matches!(what, Fetch::Meta | Fetch::Candles { .. });
         self.handle.spawn(async move {
-            if let Err(e) = venue.run_fetch(what).await {
-                venue.send(Event::Notice(2, e));
-            }
+            let event = match venue.run_fetch(what).await {
+                Ok(event) => event,
+                Err(e) => Event::Notice(2, e),
+            };
+            if public { venue.send(event) } else { venue.send_account(event) }
         });
     }
 
-    async fn run_fetch(&self, what: Fetch) -> Result<(), String> {
-        let event = match what {
+    async fn run_fetch(&self, what: Fetch) -> Result<Event, String> {
+        Ok(match what {
             Fetch::Meta => Event::Meta(self.info::<Meta>(json!({"type": "meta", "dex": ""})).await?.universe),
             Fetch::Candles { coin, interval, width_ms } => {
                 let end = now_ms();
@@ -238,7 +273,7 @@ impl Venue {
             Fetch::Fills(user) => {
                 Event::Fills(ws::sorted_fills(self.info(json!({"type": "userFills", "user": user, "aggregateByTime": false})).await?))
             }
-            Fetch::Funding(user) => return self.fetch_funding(&user).await,
+            Fetch::Funding(user) => self.fetch_funding(&user).await?,
             Fetch::History(user) => {
                 let mut rows: Vec<StatusRow> = self.info(json!({"type": "historicalOrders", "user": user})).await?;
                 rows.sort_by_key(|row| row.status_timestamp);
@@ -257,22 +292,21 @@ impl Venue {
                 let usdc = state.balances.iter().find(|b| b.coin == "USDC");
                 Event::Spot { total: usdc.map_or(0, |b| b.total), hold: usdc.map_or(0, |b| b.hold) }
             }
-        };
-        self.send(event);
-        Ok(())
+        })
     }
 
-    async fn fetch_funding(&self, user: &str) -> Result<(), String> {
+    async fn fetch_funding(&self, user: &str) -> Result<Event, String> {
         let end = now_ms();
         let mut start = end.saturating_sub(30 * 24 * 60 * 60 * 1000);
         for _ in 0..12 {
             let page: Vec<Value> =
                 self.info(json!({"type": "userFunding", "user": user, "startTime": start, "endTime": end})).await?;
-            self.send(Event::Funding(wire::funding_rows(&page)));
-            let Some(last) = page.last().filter(|_| page.len() >= 500).and_then(|row| row["time"].as_u64()) else { break };
+            let rows = Event::Funding(wire::funding_rows(&page));
+            let Some(last) = page.last().filter(|_| page.len() >= 500).and_then(|row| row["time"].as_u64()) else { return Ok(rows) };
+            self.send_account(rows);
             start = if last > start { last } else { last + 1 };
         }
-        Ok(())
+        Ok(Event::Funding(Vec::new()))
     }
 
     async fn exchange<A: Serialize>(&self, session: &Session, action: A) -> Result<Value, String> {
@@ -437,7 +471,7 @@ impl Venue {
     async fn read_arbitrum(&self, owner: &[u8; 20]) {
         let chain = if self.mainnet { &arbitrum::MAINNET } else { &arbitrum::TESTNET };
         match arbitrum::balances(&self.http, chain, owner).await {
-            Ok((usdc, wei)) => self.send(Event::Arbitrum { usdc: usdc as i64 * 100, wei }),
+            Ok((usdc, wei)) => self.send_account(Event::Arbitrum { usdc: usdc as i64 * 100, wei }),
             Err(e) => self.send(Event::Notice(1, format!("Could not read your Arbitrum balance: {e}"))),
         }
     }

@@ -1,11 +1,12 @@
 use super::Parsec;
-use super::dialogs::{banner, para, rule};
+use super::chrome::short;
+use super::dialogs::{actions, banner, para, rule};
 use super::input::{InputEvent, TextInput};
 use super::theme::*;
+use super::widgets::*;
 use crate::num;
 use crate::venue::Progress;
 use crate::venue::arbitrum::eth_text;
-use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 pub struct TransferUi {
@@ -17,7 +18,7 @@ pub struct TransferUi {
 
 impl TransferUi {
     pub fn new(cx: &mut Context<Parsec>) -> Self {
-        let amount = cx.new(|cx| TextInput::new(cx, "0.00", false));
+        let amount = cx.new(|cx| TextInput::bare(cx, "0.00"));
         let key = cx.new(|cx| TextInput::new(cx, "0x...", true));
         for input in [&amount, &key] {
             cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
@@ -26,14 +27,11 @@ impl TransferUi {
     }
 }
 
-fn short(address: &str) -> String {
-    format!("{}...{}", &address[..6], &address[address.len() - 4..])
-}
-
 impl Parsec {
-    pub fn open_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_transfer(&mut self, withdraw: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.transfer.open = true;
-        if !matches!(self.m.transfer, Some(Progress::Working(_))) {
+        if !self.m.transferring() {
+            self.transfer.withdraw = withdraw;
             self.m.transfer = None;
         }
         self.m.fetch_arbitrum();
@@ -50,7 +48,7 @@ impl Parsec {
         cx.notify();
     }
 
-    pub fn transfer_modal(&mut self, cx: &mut Context<Self>) -> Option<(&'static str, f32, Vec<AnyElement>)> {
+    pub fn transfer_modal(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<(&'static str, f32, Vec<AnyElement>)> {
         if !self.transfer.open {
             return None;
         }
@@ -60,7 +58,7 @@ impl Parsec {
         };
         let wallet = short(&session.master_address());
         let (mainnet, withdraw) = (self.m.mainnet, self.transfer.withdraw);
-        let working = matches!(self.m.transfer, Some(Progress::Working(_)));
+        let working = self.m.transferring();
         for input in [&self.transfer.amount, &self.transfer.key] {
             input.update(cx, |i, _| i.disabled = working);
         }
@@ -110,9 +108,9 @@ impl Parsec {
         };
         let mut body = vec![
             banner(mainnet, if mainnet { " -- real funds" } else { "" }).into_any_element(),
-            tabs(&["Deposit", "Withdraw"], withdraw as usize, |i| {
+            tabs("transfer-tabs", &["Deposit", "Withdraw"], withdraw as usize, true, window, |i| {
                 cx.listener(move |this, _, window, cx| {
-                    if !matches!(this.m.transfer, Some(Progress::Working(_))) && this.transfer.withdraw != (i == 1) {
+                    if !this.m.transferring() && this.transfer.withdraw != (i == 1) {
                         this.transfer.withdraw = i == 1;
                         this.m.transfer = None;
                         this.transfer.amount.update(cx, |input, cx| input.clear(cx));
@@ -124,18 +122,14 @@ impl Parsec {
             .into_any_element(),
             para(route, pal().text).into_any_element(),
             txt(holdings, pal().muted).into_any_element(),
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().flex_1().child(self.transfer.amount.clone()))
+            field("Amount", &self.transfer.amount, window, cx)
                 .child(txt("USDC", pal().muted))
-                .child(button("transfer-max", "Max", max.is_some()).w(px(56.)).when_some(max, |b, max| {
-                    b.on_click(cx.listener(move |this, _, _, cx| {
+                .child(button("transfer-max", "Max", max.is_some()).tone(Tone::Ghost).active(max.is_some()).height(24.).text(SMALL).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(max) = max {
                         this.transfer.amount.update(cx, |input, cx| input.set(&num::wire(max), cx));
-                        cx.notify();
-                    }))
-                }))
+                    }
+                    cx.notify();
+                })))
                 .into_any_element(),
             para(terms, pal().muted).into_any_element(),
             rule().into_any_element(),
@@ -145,23 +139,21 @@ impl Parsec {
         ];
         body.extend(status.map(IntoElement::into_any_element));
         body.push(
-            div()
-                .flex()
-                .gap_2()
-                .child(button("transfer-go", label, ready).w(px(200.)).when_some(amount.filter(|_| ready), |b, amount| {
-                    b.on_click(cx.listener(move |this, _, _, cx| {
-                        let key = this.transfer.key.update(cx, |input, cx| input.take(cx));
-                        if this.transfer.withdraw {
-                            this.m.withdraw(key, amount);
-                        } else {
-                            this.m.deposit(key, amount);
-                        }
-                        cx.notify();
-                    }))
-                }))
-                .child(button("transfer-close", "Close", true).w(px(120.)).on_click(cx.listener(|this, _, window, cx| this.close_transfer(window, cx))))
-                .into_any_element(),
+            actions([
+                button("transfer-go", label, ready).tone(Tone::Primary).on_click(cx.listener(move |this, _, _, cx| {
+                    let Some(amount) = amount.filter(|_| ready) else { return };
+                    let key = this.transfer.key.update(cx, |input, cx| input.take(cx));
+                    if this.transfer.withdraw {
+                        this.m.withdraw(key, amount);
+                    } else {
+                        this.m.deposit(key, amount);
+                    }
+                    cx.notify();
+                })),
+                button("transfer-close", "Close", true).on_click(cx.listener(|this, _, window, cx| this.close_transfer(window, cx))),
+            ])
+            .into_any_element(),
         );
-        Some(("Deposit / Withdraw", 520., body))
+        Some(("Deposit / Withdraw", 480., body))
     }
 }

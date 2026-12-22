@@ -39,12 +39,19 @@ pub struct Saved {
     pub panes: Vec<SavedPane>,
     pub active: usize,
     pub sizes: Sizes,
+    pub favorites: Vec<String>,
+    pub ticker_top: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
-    pub appearance: Appearance,
+    #[serde(deserialize_with = "known")]
+    pub appearance: Option<Appearance>,
+}
+
+fn known<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Appearance>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
 }
 
 pub fn prefs_path() -> PathBuf {

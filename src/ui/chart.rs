@@ -1,4 +1,6 @@
+use super::icons;
 use super::theme::*;
+use super::widgets::*;
 use super::{Drag, Parsec, Popup};
 use crate::model::{FIRST_VENUE, INTERVALS};
 use crate::num::{self, SCALE};
@@ -7,6 +9,7 @@ use crate::venue::wire::Candle;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -17,12 +20,16 @@ const DEFAULT_OFFSET: f64 = 6.;
 const MIN_VISIBLE: f64 = 2.;
 const ZOOM: f32 = 1.10;
 const TOP_MARGIN: f64 = 0.10;
+const LEGEND_H: f32 = 62.;
 const BOTTOM_MARGIN_VOLUME: f64 = 0.25;
 const BOTTOM_MARGIN: f64 = 0.08;
 const VOLUME_FRAC: f32 = 0.20;
 const LABEL: f32 = 12.5;
 const LINE_H: f32 = LABEL * 1.3;
-const INTERVAL_LABELS: [&str; 11] = ["1s", "5s", "10s", "30s", "1m", "5m", "15m", "30m", "1h", "4h", "D"];
+const INTERVAL_LABELS: [&str; 12] = ["1s", "5s", "10s", "30s", "1m", "5m", "15m", "30m", "1h", "4h", "1D", "1W"];
+const QUICK: [usize; 7] = [4, 5, 6, 8, 9, 10, 11];
+const QUICK_W: f32 = 38.;
+const TOOLBAR: f32 = 38.;
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
@@ -817,8 +824,9 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
         let space = |v: f64| if s.log { v.max(1e-12).log10() } else { v };
         let (a, b) = (space(lo), space(hi));
         let span = (b - a).max(1e-9);
-        let usable = 1. - TOP_MARGIN - bottom;
-        let (na, nb) = (a - span / usable * bottom, b + span / usable * TOP_MARGIN);
+        let top = TOP_MARGIN.max((LEGEND_H / plot_h) as f64).min(0.35);
+        let usable = 1. - top - bottom;
+        let (na, nb) = (a - span / usable * bottom, b + span / usable * top);
         let back = |v: f64| if s.log { 10f64.powf(v) } else { v };
         (s.lo, s.hi) = (back(na), back(nb));
     }
@@ -944,7 +952,11 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
             let now = now_ms();
             if close_ms > now {
                 let left = (close_ms - now).div_ceil(1000);
-                let countdown = if left >= 3600 { format!("{}:{:02}:{:02}", left / 3600, left % 3600 / 60, left % 60) } else { format!("{}:{:02}", left / 60, left % 60) };
+                let countdown = match left {
+                    86_400.. => format!("{}d {}h", left / 86_400, left % 86_400 / 3600),
+                    3600.. => format!("{}:{:02}:{:02}", left / 3600, left % 3600 / 60, left % 60),
+                    _ => format!("{}:{:02}", left / 60, left % 60),
+                };
                 let cy = tag_y + tag_half * 2. + 2.;
                 if cy + tag_half < y1 {
                     gutter_tag(window, cx, x1, x1 + gutter, cy, &countdown, pal().chip.into(), tint.into(), 0);
@@ -1156,88 +1168,86 @@ impl Parsec {
         levels
     }
 
-    pub fn chart_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub fn chart_panel(&mut self, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let active = self.active();
         let interval = self.panes[active].interval;
         let (volume, armed) = {
             let s = self.panes[active].chart.s.borrow();
             (s.volume, s.measure.armed)
         };
-        let toggle = |id: &'static str, on: bool| {
-            div()
-                .id(id)
-                .px_1p5()
-                .h(px(20.))
-                .flex()
-                .items_center()
-                .rounded(px(3.))
-                .cursor_pointer()
-                .text_color(if on { pal().accent } else { pal().muted })
-                .hover(|s| s.bg(pal().raised).text_color(if on { pal().accent } else { pal().text }))
-                .child(id)
-        };
         let can_add = self.panes.len() < MAX_PANES && !self.m.universe.is_empty();
+        let quick = QUICK.iter().position(|i| *i == interval);
+        let roomy = width >= QUICK.len() as f32 * QUICK_W + 210.;
+        let listed = !roomy || quick.is_none();
+        let open = self.open == Some(Popup::Interval);
+        let more = div()
+            .child(
+                dropdown("interval-more", if listed { INTERVAL_LABELS[interval] } else { "More" }, open)
+                    .active(listed)
+                    .width(74.)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle(Popup::Interval, window, cx))),
+            )
+            .when(open, |d| d.child(self.interval_menu(interval, cx)));
         let toolbar = div()
             .flex()
             .flex_none()
             .items_center()
-            .flex_wrap()
-            .gap_0p5()
-            .min_h(px(30.))
-            .py(px(3.))
-            .px_2()
+            .gap(px(6.))
+            .h(px(TOOLBAR))
+            .px(px(8.))
             .border_b_1()
             .border_color(pal().border)
-            .children(INTERVAL_LABELS.iter().enumerate().map(|(i, label)| {
-                div()
-                    .id(("interval", i))
-                    .px_1p5()
-                    .h(px(20.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(3.))
-                    .cursor_pointer()
-                    .text_color(if i == interval { pal().accent } else { pal().muted })
-                    .hover(|s| s.bg(pal().raised))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let k = this.active();
-                        this.panes[k].interval = i;
-                        cx.notify();
-                    }))
-                    .child(*label)
-            }))
-            .child(div().w(px(12.)))
-            .child(toggle("vol", volume).on_click(cx.listener(|this, _, _, cx| {
+            .when(roomy, |d| {
+                let labels = QUICK.iter().map(|i| INTERVAL_LABELS[*i].into()).collect();
+                d.child(div().w(px(QUICK.len() as f32 * QUICK_W)).flex_none().text_size(px(SMALL)).child(segmented("intervals", labels, quick, None, CONTROL, |i| {
+                    cx.listener(move |this, _, _, cx| this.pick_interval(QUICK[i], cx))
+                })))
+            })
+            .child(more)
+            .child(div().flex_1())
+            .child(icon_button("volume", icons::BARS).active(volume).tooltip(if volume { "Hide volume" } else { "Show volume" }).on_click(cx.listener(|this, _, _, cx| {
                 let mut s = this.active_chart();
                 s.volume = !s.volume;
                 cx.notify();
             })))
-            .child(toggle("measure", armed).on_click(cx.listener(|this, _, _, cx| {
+            .child(icon_button("measure", icons::RULER).active(armed).tooltip("Measure: drag across the chart to read the change in price, time and volume").on_click(cx.listener(|this, _, _, cx| {
                 let mut s = this.active_chart();
                 s.measure.armed = !s.measure.armed;
                 cx.notify();
             })))
-            .child(
-                div()
-                    .id("add-pane")
-                    .ml_auto()
-                    .px_1p5()
-                    .h(px(20.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(3.))
-                    .text_color(if can_add { pal().muted } else { pal().faint })
-                    .when(can_add, |d| {
-                        d.cursor_pointer().hover(|s| s.bg(pal().raised).text_color(pal().text)).on_click(cx.listener(|this, _, _, cx| {
-                            this.add_pane();
-                            cx.notify();
-                        }))
-                    })
-                    .tooltip(tip(if can_add { "Add a chart for another coin (up to 4)." } else { "Four charts at most." }))
-                    .child("+ chart"),
-            );
+            .child(icon_button("add-pane", icons::PLUS).enabled(can_add).tooltip(if can_add { "Add a chart for another coin (up to 4)" } else { "Four charts at most" }).on_click(cx.listener(|this, _, _, cx| {
+                this.add_pane();
+                cx.notify();
+            })));
         let grid = self.chart_grid(cx);
         div().size_full().flex().flex_col().child(toolbar).child(div().flex_1().min_h_0().flex().flex_col().child(grid))
+    }
+
+    fn pick_interval(&mut self, interval: usize, cx: &mut Context<Self>) {
+        self.open = None;
+        let k = self.active();
+        self.panes[k].interval = interval;
+        self.sync_charts();
+        cx.notify();
+    }
+
+    fn interval_menu(&self, current: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const GROUPS: [(&str, Range<usize>); 4] = [("Seconds", 0..4), ("Minutes", 4..8), ("Hours", 8..10), ("Days", 10..12)];
+        popup(div().p(px(5.)).flex().flex_col().gap(px(8.)).on_mouse_down_out(Self::dismiss(cx)).children(GROUPS.map(|(name, group)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(txt(name, pal().muted).w(px(62.)).text_size(px(SMALL)))
+                .children(group.map(|i| {
+                    button(("interval", i), INTERVAL_LABELS[i], true)
+                        .active(i == current)
+                        .width(44.)
+                        .height(26.)
+                        .text(SMALL)
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick_interval(i, cx)))
+                }))
+        })))
     }
 
     fn chart_grid(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1280,49 +1290,24 @@ impl Parsec {
         let body = self.chart_body(k, cx);
         let picker = div()
             .child(
-                dropdown_fit(("pane-coin", k), if coin.is_empty() { "--".to_string() } else { coin })
+                dropdown(("pane-coin", k), if coin.is_empty() { "--".to_string() } else { coin }, self.open == Some(Popup::PaneCoin(k)))
+                    .height(24.)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.active_pane = k;
                         this.toggle(Popup::PaneCoin(k), window, cx);
                     }))
-                    .tooltip(tip(if k == 0 { "The coin you trade: the book and ticket follow this chart." } else { "The coin for this chart only." })),
+                    .tooltip(if k == 0 { "The coin you trade: the book and ticket follow this chart." } else { "The coin for this chart only." }),
             )
             .when(self.open == Some(Popup::PaneCoin(k)), |d| d.child(self.coin_popup(Some(k), cx)));
         let close = (k > 0).then(|| {
-            div()
-                .id(("pane-close", k))
-                .size(px(22.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(3.))
-                .occlude()
-                .cursor_pointer()
-                .text_color(pal().muted)
-                .hover(|s| s.bg(pal().raised).text_color(pal().text))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.close_pane(k);
-                    cx.notify();
-                }))
-                .tooltip(tip("Close this chart"))
-                .child("×")
+            icon_button(("pane-close", k), icons::CLOSE).height(24.).tooltip("Close this chart").on_click(cx.listener(move |this, _, _, cx| {
+                this.close_pane(k);
+                cx.notify();
+            }))
         });
         let (auto, log) = self.panes[k].chart.scale();
         let corner = |id: &'static str, label: &'static str, on: bool, tooltip: &'static str| {
-            div()
-                .id((id, k))
-                .size(px(18.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(3.))
-                .border_1()
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .map(|d| if on { d.bg(pal().text).border_color(pal().text).text_color(pal().bg) } else { d.border_color(pal().border).text_color(pal().muted).hover(|s| s.border_color(pal().muted).text_color(pal().text)) })
-                .tooltip(tip(tooltip))
-                .child(label)
+            button((id, k), label, true).active(on).width(20.).height(20.).text(11.).tooltip(tooltip)
         };
         let scale = div()
             .absolute()

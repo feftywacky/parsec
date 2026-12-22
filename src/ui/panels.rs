@@ -1,5 +1,7 @@
+use super::dialogs::{actions, para, rule};
 use super::input::{InputEvent, TextInput};
 use super::theme::*;
+use super::widgets::*;
 use super::{Parsec, Popup};
 use crate::model::{self, AGGREGATIONS, FILL_CAP, cost_basis, roe_bps, seconds_to_funding};
 use crate::num::{self, SCALE, notional};
@@ -26,7 +28,7 @@ pub struct PanelUi {
     pub confirm_close: Option<String>,
     pub confirm_all: bool,
     pub note: Option<(String, bool, u64)>,
-    price: (String, usize),
+    pub price: (String, usize),
     ladder: Rc<Cell<Bounds<Pixels>>>,
     table_x: [ScrollHandle; 7],
     panel_y: ScrollHandle,
@@ -36,8 +38,8 @@ pub struct PanelUi {
 impl PanelUi {
     pub fn new(cx: &mut Context<Parsec>) -> Self {
         let leg = |cx: &mut Context<Parsec>| {
-            let px = cx.new(|cx| TextInput::new(cx, "", false));
-            let sz = cx.new(|cx| TextInput::new(cx, "all", false));
+            let px = cx.new(|cx| TextInput::bare(cx, "none"));
+            let sz = cx.new(|cx| TextInput::bare(cx, "all"));
             cx.subscribe(&px, |_, _, _: &InputEvent, cx| cx.notify()).detach();
             cx.subscribe(&sz, |_, _, _: &InputEvent, cx| cx.notify()).detach();
             Leg { px, pct: false, sz, sz_coin: false }
@@ -56,6 +58,10 @@ impl PanelUi {
             panel_y: ScrollHandle::new(),
             ticket_y: ScrollHandle::new(),
         }
+    }
+
+    pub fn forget(&mut self) {
+        (self.tpsl, self.confirm_close, self.confirm_all, self.note) = (None, None, false, None);
     }
 }
 
@@ -121,7 +127,11 @@ fn dash(width: f32) -> AnyElement {
 }
 
 const SIDE_BAR: f32 = 3.;
-const ACTIONS_W: f32 = 104.;
+const ACTIONS_W: f32 = 112.;
+const ROW: f32 = 25.;
+
+const LEVEL: f32 = 22.;
+const SPREAD: f32 = 26.;
 
 fn market_cell(p: &Position, width: f32) -> AnyElement {
     let side = if p.szi > 0 { pal().bid } else { pal().ask };
@@ -141,19 +151,19 @@ fn market_cell(p: &Position, width: f32) -> AnyElement {
 }
 
 fn row(cells: Vec<AnyElement>) -> Div {
-    div().flex().items_center().h(px(22.)).gap(px(COLUMN_GAP)).border_b_1().border_color(pal().border.opacity(0.5)).children(cells)
+    div().flex().items_center().h(px(ROW)).gap(px(COLUMN_GAP)).border_b_1().border_color(pal().border.opacity(0.5)).children(cells)
 }
 
 fn header(cols: &[(&'static str, f32)]) -> Div {
     div()
         .flex()
-        .h(px(22.))
+        .h(px(ROW))
         .flex_none()
         .gap(px(COLUMN_GAP))
         .items_center()
         .border_b_1()
         .border_color(pal().border)
-        .text_color(pal().muted)
+        .text_size(px(SMALL))
         .children(cols.iter().map(|(name, width)| cell(*name, pal().muted, *width)))
 }
 
@@ -206,100 +216,6 @@ fn step_label(step: i64) -> String {
 }
 
 impl Parsec {
-    pub fn instrument_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let strip = div().flex().flex_none().flex_wrap().items_center().min_h(px(52.)).py(px(5.)).px_3().gap_x(px(28.)).gap_y(px(4.)).bg(pal().bg).border_1().border_color(pal().canvas);
-        if self.m.universe.is_empty() {
-            return strip.child(txt("loading markets...", pal().muted));
-        }
-        let coin = self.m.coin.clone();
-        let picker = div()
-            .child(dropdown("coin", coin.clone(), 150.).on_click(cx.listener(|this, _, window, cx| this.toggle(Popup::Coin, window, cx))))
-            .when(self.open == Some(Popup::Coin), |d| d.child(self.coin_popup(None, cx)));
-        let Some(market) = self.m.market().filter(|m| m.ctx_clock.age_ms().is_some()) else {
-            return strip.child(picker).child(txt("waiting for market data...", pal().muted));
-        };
-        let ctx = market.ctx;
-        let szd = self.m.sz_decimals(&coin);
-        let price = num::px(ctx.mark_px, szd);
-        if self.panels.price.0 != coin || price.len() > self.panels.price.1 {
-            self.panels.price = (coin.clone(), price.len());
-        }
-        let sample: String = "0".repeat(self.panels.price.1.max(1));
-        let price_w = text_width(window, &sample, 20.) + 4.;
-        let sample_w = text_width(window, &sample, 14.);
-        let metric = |label: &'static str, widest: &str, value: String, color: Rgba| {
-            let width = text_width(window, label, 14.).max(text_width(window, widest, 14.).max(sample_w));
-            div().flex().flex_col().child(txt(label, pal().muted)).child(slot(value, color, width, false))
-        };
-        let change = if ctx.prev_day_px > 0 { num::change(ctx.prev_day_px, ctx.mark_px) } else { 0 };
-        let funding_s = seconds_to_funding(now_ms());
-        strip
-            .child(picker)
-            .child(
-                div()
-                    .id("mark")
-                    .text_size(px(20.))
-                    .child(slot(price, pal().text, price_w, false))
-                    .tooltip(tip("Mark price: what margin, P&L and liquidations are measured against.")),
-            )
-            .child(metric("Oracle", "", num::px(ctx.oracle_px, szd), pal().text))
-            .child(metric("24h Change", "-000.00%", num::pct(change, 2), if change < 0 { pal().ask } else { pal().bid }))
-            .child(metric("24h Volume", "$00,000,000,000.00", num::usd(ctx.day_ntl_vlm), pal().text))
-            .child(metric("Open Interest", "$00,000,000,000.00", num::usd(notional(ctx.mark_px, ctx.open_interest)), pal().text))
-            .child(
-                div().flex().flex_col().child(txt("Funding / Countdown", pal().muted)).child(
-                    div()
-                        .flex()
-                        .gap(px(10.))
-                        .child(slot(num::pct(ctx.funding, 4), if ctx.funding < 0 { pal().ask } else { pal().bid }, text_width(window, "-0.0000%", 14.), false))
-                        .child(slot(num::clock(funding_s), if funding_s <= 60 { pal().warn } else { pal().text }, text_width(window, "00:00:00", 14.), false)),
-                ),
-            )
-    }
-
-    pub fn coin_popup(&mut self, pane: Option<usize>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let filter = self.coin_search.read(cx).text().to_lowercase();
-        let selected = pane.map_or_else(|| self.m.coin.clone(), |k| self.pane_coin(k));
-        let items: Vec<String> = self
-            .m
-            .universe
-            .iter()
-            .filter(|a| (!a.is_delisted || a.name == selected) && a.name.to_lowercase().contains(&filter))
-            .map(|a| a.name.clone())
-            .collect();
-        popup(
-            div()
-                .w(px(200.))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .on_mouse_down_out(Self::dismiss(cx))
-                .child(self.coin_search.clone())
-                .child(
-                    div().id("coin-list").max_h(px(360.)).overflow_y_scroll().flex().flex_col().children(if items.is_empty() {
-                        vec![txt("No matching markets", pal().muted).into_any_element()]
-                    } else {
-                        items
-                            .into_iter()
-                            .map(|name| {
-                                let pick = name.clone();
-                                menu_item(SharedString::from(format!("coin-{name}")), name.clone(), name == selected)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open = None;
-                                        match pane {
-                                            Some(k) => this.pick_pane_coin(k, &pick),
-                                            None => this.m.select(&pick),
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .into_any_element()
-                            })
-                            .collect()
-                    }),
-                ),
-        )
-    }
-
     pub fn book(&mut self, width: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let coin = self.m.coin.clone();
         let szd = self.m.sz_decimals(&coin);
@@ -316,7 +232,7 @@ impl Parsec {
         let usd = self.book_usd;
         let unit = if usd { "USDC".to_string() } else { coin.clone() };
         let ladder_h = f32::from(self.panels.ladder.get().size.height);
-        let rows = if ladder_h > 0. { ((ladder_h - 40.) / 46.) as usize } else { 10 }.clamp(3, 20);
+        let rows = if ladder_h > 0. { ((ladder_h - SPREAD - 12.) / (2. * LEVEL)) as usize } else { 10 }.clamp(3, 20);
         let take = |levels: &[crate::venue::wire::Level]| -> Vec<(i64, i64, i64)> {
             let mut running = 0;
             levels.iter().take(rows).map(|l| {
@@ -328,7 +244,7 @@ impl Parsec {
         let max_cum = asks.last().map_or(0, |r| r.2).max(bids.last().map_or(0, |r| r.2)).max(1);
         let ask_edge = asks.last().map_or(reference / step * step + step, |r| r.0);
         let bid_edge = bids.last().map_or(reference / step * step, |r| r.0);
-        let columns = |sample: &str| text_width(window, &num::px(ask_edge, szd), 14.) + 2. * text_width(window, sample, 14.) + 24.;
+        let columns = |sample: &str| text_width(window, &num::px(ask_edge, szd), TEXT) + 2. * text_width(window, sample, TEXT) + 24.;
         let cents = columns("$00,000,000.00") <= width;
         let money = |v: i64| {
             let text = num::usd(v);
@@ -342,8 +258,8 @@ impl Parsec {
                 .relative()
                 .flex()
                 .items_center()
-                .h(px(23.))
-                .px_1()
+                .h(px(LEVEL))
+                .px(px(6.))
                 .cursor_pointer()
                 .hover(|s| s.bg(pal().hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -369,14 +285,17 @@ impl Parsec {
             let spread = (best_ask - best_bid).max(0);
             let mid = best_bid + (best_ask - best_bid) / 2;
             div()
+                .size_full()
                 .flex()
-                .px_1()
-                .child(div().flex_1().child(num::px(mid, szd)))
+                .items_center()
+                .px(px(6.))
+                .gap(px(8.))
+                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(num::px(mid, szd)))
                 .child(txt("Spread", pal().muted).flex_1())
                 .child(txt(num::px(spread, szd), pal().muted).flex_1())
                 .child(div().flex_1().flex().justify_end().text_color(pal().muted).child(num::pct(num::change(mid, mid + spread), 3)))
         } else {
-            div().px_1().child(txt("spread unavailable", pal().muted))
+            div().size_full().flex().items_center().px(px(6.)).child(txt("spread unavailable", pal().muted))
         };
         let open = self.open;
         let choices: Vec<(usize, i64)> = {
@@ -400,12 +319,12 @@ impl Parsec {
             .child(
                 div()
                     .flex()
-                    .gap_2()
+                    .justify_between()
                     .child(
                         div()
-                            .child(dropdown("step", step_label(step), 110.).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::Step, w, cx))))
+                            .child(dropdown("step", step_label(step), open == Some(Popup::Step)).height(26.).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::Step, w, cx))))
                             .when(open == Some(Popup::Step), |d| {
-                                d.child(popup(div().on_mouse_down_out(Self::dismiss(cx)).children(choices.into_iter().map(|(i, option)| {
+                                d.child(popup(div().w(px(120.)).on_mouse_down_out(Self::dismiss(cx)).children(choices.into_iter().map(|(i, option)| {
                                     menu_item(SharedString::from(format!("step{i}")), step_label(option), option == step).on_click(cx.listener(move |this, _, _, cx| {
                                         this.open = None;
                                         this.m.set_aggregation(i);
@@ -416,9 +335,9 @@ impl Parsec {
                     )
                     .child(
                         div()
-                            .child(dropdown("book-unit", unit.clone(), 80.).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::BookUnit, w, cx))))
+                            .child(dropdown("book-unit", unit.clone(), open == Some(Popup::BookUnit)).height(26.).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::BookUnit, w, cx))))
                             .when(open == Some(Popup::BookUnit), |d| {
-                                d.child(popup(div().on_mouse_down_out(Self::dismiss(cx)).children([("USDC".to_string(), true), (coin.clone(), false)].into_iter().map(|(label, in_usd)| {
+                                d.child(popup(div().w(px(120.)).on_mouse_down_out(Self::dismiss(cx)).children([("USDC".to_string(), true), (coin.clone(), false)].into_iter().map(|(label, in_usd)| {
                                     menu_item(SharedString::from(format!("unit-{in_usd}")), label, in_usd == usd).on_click(cx.listener(move |this, _, _, cx| {
                                         this.open = None;
                                         this.book_usd = in_usd;
@@ -431,7 +350,10 @@ impl Parsec {
             .child(
                 div()
                     .flex()
-                    .px_1()
+                    .items_center()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .text_size(px(SMALL))
                     .text_color(pal().muted)
                     .border_b_1()
                     .border_color(pal().border)
@@ -448,7 +370,7 @@ impl Parsec {
                     .flex_col()
                     .child(canvas(move |b, _, _| ladder.set(b), |_, _, _, _| {}).absolute().size_full())
                     .children(ask_rows)
-                    .child(div().py_1().my_1().border_t_1().border_b_1().border_color(pal().border).child(spread_row))
+                    .child(div().h(px(SPREAD)).flex_none().my(px(4.)).rounded(px(5.)).bg(pal().raised).child(spread_row))
                     .children(bid_rows),
             )
             .into_any_element()
@@ -534,7 +456,7 @@ impl Parsec {
         let realized = self.m.realized_total();
         let funding = self.m.funding_total();
         let settled = realized.pnl + funding;
-        let slot_w = text_width(window, "-$000,000.00", 14.);
+        let slot_w = text_width(window, "-$000,000.00", TEXT);
         let realized_tip = format!(
             "Cash settled over the history held here: everything except open marks.\n\nClosed P&L {} over {} fills\nFees {}\nFunding {}\nTotal {}\n\nFills reach back through the venue's most recent {FILL_CAP}, funding through the\nlast 30 days, so the two can cover different windows. The Funding column\nbelow is the venue's own figure since each position opened and will not\ntie out against the funding line here.",
             num::usd_fine(realized.pnl + realized.fees),
@@ -547,7 +469,7 @@ impl Parsec {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_x(px(22.))
+            .gap_x(px(if width < 1000. { 10. } else { 22. }))
             .gap_y(px(2.))
             .child(stat("Unrealized", num::usd(unrealized), signed(unrealized), slot_w))
             .child(div().id("realized").child(stat("Realized", num::usd_fine(settled), signed(settled), slot_w)).tooltip(tip(realized_tip)))
@@ -555,7 +477,7 @@ impl Parsec {
             .child(stat("Margin used", num::usd(margin), pal().text, slot_w))
             .child(div().id("cost").child(stat("Cost basis", num::usd(cost), pal().text, slot_w)).tooltip(tip("Entry value over leverage, summed over the open positions: the margin\nHyperliquid counts them as opened with. Unlike margin used it does not\nmove with the mark.")))
             .when(!positions.is_empty(), |d| {
-                d.child(button("close-all", "Close All", true).on_click(cx.listener(|this, _, _, cx| {
+                d.child(div().flex_1()).child(button("close-all", "Close all", true).tone(Tone::Danger).height(24.).text(SMALL).on_click(cx.listener(|this, _, _, cx| {
                     this.panels.confirm_all = true;
                     cx.notify();
                 })))
@@ -586,7 +508,7 @@ impl Parsec {
         let body = if positions.is_empty() {
             empty("No open positions.")
         } else {
-            let head = div().flex().h(px(22.)).flex_none().gap(px(COLUMN_GAP)).items_center().border_b_1().border_color(pal().border).children(cols.iter().enumerate().map(|(i, (name, width))| {
+            let head = div().flex().h(px(ROW)).flex_none().gap(px(COLUMN_GAP)).items_center().text_size(px(SMALL)).border_b_1().border_color(pal().border).children(cols.iter().enumerate().map(|(i, (name, width))| {
                 let c = div().id(*name).w(px(*width)).flex_none().text_color(pal().muted).when(i == 0, |d| d.pl(px(SIDE_BAR + 6.))).child(*name);
                 match help(name) {
                     Some(text) => c.tooltip(tip(text)).into_any_element(),
@@ -606,7 +528,7 @@ impl Parsec {
                     ),
                 )
                 .child(scroll_bar(x, Axis::Horizontal));
-            let pinned = div().w(px(COLUMN_GAP + ACTIONS_W)).flex_none().flex().flex_col().child(div().h(px(22.)).border_b_1().border_color(pal().border)).children(actions);
+            let pinned = div().w(px(COLUMN_GAP + ACTIONS_W)).flex_none().flex().flex_col().child(div().h(px(ROW)).border_b_1().border_color(pal().border)).children(actions);
             scroll_y("positions", &self.panels.panel_y, div().flex().items_start().child(columns).child(pinned)).into_any_element()
         };
         div()
@@ -678,11 +600,11 @@ impl Parsec {
         let coin = p.coin.clone();
         let (close_coin, tpsl_coin) = (coin.clone(), coin.clone());
         div()
-            .h(px(22.))
+            .h(px(ROW))
             .flex()
             .items_center()
             .justify_end()
-            .gap_1()
+            .gap(px(6.))
             .border_b_1()
             .border_color(pal().border.opacity(0.5))
             .child(small_button(SharedString::from(format!("close-{coin}")), "Close").on_click(cx.listener(move |this, _, _, cx| {
@@ -754,7 +676,7 @@ impl Parsec {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().child(button("cancel-all", "Cancel All", n > 0).when(n > 0, |b| b.on_click(cx.listener(|this, _, _, _| this.m.cancel_all())))))
+            .child(div().flex().child(button("cancel-all", "Cancel all", n > 0).tone(Tone::Danger).height(24.).text(SMALL).on_click(cx.listener(|this, _, _, _| this.m.cancel_all()))))
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
@@ -980,10 +902,10 @@ impl Parsec {
         let millis = |ms: u64| format!("{} ms", num::count(ms as i64));
         let widths = [150., 130., 80., 100., 100., 90.];
         let line = |cells: [(String, Rgba); 6], dot_color: Option<Rgba>| {
-            div().flex().h(px(22.)).items_center().border_b_1().border_color(pal().border.opacity(0.5)).children(cells.into_iter().enumerate().map(|(i, (text, color))| {
+            div().flex().h(px(ROW)).items_center().border_b_1().border_color(pal().border.opacity(0.5)).children(cells.into_iter().enumerate().map(|(i, (text, color))| {
                 let c = div().w(px(widths[i])).flex_none().flex().gap_1p5().items_center().text_color(color);
                 let c = if i >= 2 { c.justify_end() } else { c };
-                c.when(i == 1 && dot_color.is_some(), |c| c.child(dot(dot_color.unwrap_or(pal().muted)))).child(text)
+                c.when(i == 1 && dot_color.is_some(), |c| c.child(status_dot(dot_color.unwrap_or(pal().muted), false))).child(text)
             }))
         };
         let none = || (String::new(), pal().muted);
@@ -1214,16 +1136,8 @@ impl Parsec {
     }
 }
 
-fn para(text: impl Into<SharedString>, color: Rgba) -> Div {
-    div().text_color(color).whitespace_normal().child(text.into())
-}
-
-fn rule() -> AnyElement {
-    div().h(px(1.)).bg(pal().border).my_1().into_any_element()
-}
-
 impl Parsec {
-    pub fn position_modal(&mut self, cx: &mut Context<Self>) -> Option<(&'static str, f32, Vec<AnyElement>)> {
+    pub fn position_modal(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<(&'static str, f32, Vec<AnyElement>)> {
         let slippage = format!("{:.1}%", num::SLIPPAGE_BPS as f64 / 100.);
         if self.panels.confirm_all {
             let n = self.m.positions().count();
@@ -1234,23 +1148,22 @@ impl Parsec {
             let body = vec![
                 txt(format!("Close all {n} positions at market?"), pal().text).into_any_element(),
                 txt(format!("Each is sent as a reduce-only IOC at up to {slippage} slippage."), pal().muted).into_any_element(),
-                rule(),
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(button("close-all-yes", "Close all", true).on_click(cx.listener(|this, _, _, cx| {
+                rule().into_any_element(),
+                actions([
+                    button("close-all-yes", "Close all", true).tone(Tone::Danger).on_click(cx.listener(|this, _, _, cx| {
                         let coins: Vec<String> = this.m.positions().map(|p| p.coin.clone()).collect();
                         for coin in coins {
                             this.close_position(&coin);
                         }
                         this.panels.confirm_all = false;
                         cx.notify();
-                    })))
-                    .child(button("close-all-no", "Cancel", true).on_click(cx.listener(|this, _, _, cx| {
+                    })),
+                    button("close-all-no", "Cancel", true).on_click(cx.listener(|this, _, _, cx| {
                         this.panels.confirm_all = false;
                         cx.notify();
-                    })))
-                    .into_any_element(),
+                    })),
+                ])
+                .into_any_element(),
             ];
             return Some(("Close All Positions", 460., body));
         }
@@ -1266,20 +1179,19 @@ impl Parsec {
                 txt(format!("Close {} {coin} ({}) at market?", num::qty(p.szi.abs(), szd), if p.szi > 0 { "long" } else { "short" }), pal().text).into_any_element(),
                 txt(format!("Mark {} -- reduce-only IOC at up to {slippage} slippage.", num::px(mark, szd)), pal().muted).into_any_element(),
                 txt(format!("Realizes {} before fees", num::usd(pnl)), signed(pnl)).into_any_element(),
-                rule(),
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(button("close-yes", "Close position", true).on_click(cx.listener(move |this, _, _, cx| {
+                rule().into_any_element(),
+                actions([
+                    button("close-yes", "Close position", true).tone(Tone::Danger).on_click(cx.listener(move |this, _, _, cx| {
                         this.close_position(&coin);
                         this.panels.confirm_close = None;
                         cx.notify();
-                    })))
-                    .child(button("close-no", "Cancel", true).on_click(cx.listener(|this, _, _, cx| {
+                    })),
+                    button("close-no", "Cancel", true).on_click(cx.listener(|this, _, _, cx| {
                         this.panels.confirm_close = None;
                         cx.notify();
-                    })))
-                    .into_any_element(),
+                    })),
+                ])
+                .into_any_element(),
             ];
             return Some(("Close Position", 460., body));
         }
@@ -1288,10 +1200,10 @@ impl Parsec {
             self.panels.tpsl = None;
             return None;
         };
-        Some(("Take Profit / Stop Loss", 640., self.tpsl_body(&p, cx)))
+        Some(("Take Profit / Stop Loss", 640., self.tpsl_body(&p, window, cx)))
     }
 
-    fn tpsl_body(&mut self, p: &Position, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn tpsl_body(&mut self, p: &Position, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let coin = p.coin.clone();
         let szd = self.m.sz_decimals(&coin);
         let abs_size = p.szi.abs();
@@ -1308,7 +1220,7 @@ impl Parsec {
                         .tooltip(tip("Checked: a triggered leg rests a limit order at its trigger price\n(no slippage, but it may not fill on a gap).\nUnchecked: a triggered leg fires a market order.")),
                 )
                 .into_any_element(),
-            rule(),
+            rule().into_any_element(),
             txt("Resting triggers", pal().muted).into_any_element(),
         ];
         let (mut covered_tp, mut covered_sl) = (0, 0);
@@ -1347,11 +1259,11 @@ impl Parsec {
                 .into_any_element(),
             );
         }
-        body.push(rule());
+        body.push(rule().into_any_element());
         let tp = self.tpsl_leg(true, p, cx);
         let sl = self.tpsl_leg(false, p, cx);
         for (is_tp, leg) in [(true, &tp), (false, &sl)] {
-            body.push(self.leg_row(is_tp, &coin, cx).into_any_element());
+            body.push(self.leg_row(is_tp, &coin, window, cx).into_any_element());
             if leg.present && !leg.valid {
                 body.push(txt(format!("  {}", if leg.error.is_empty() { "invalid" } else { leg.error }), pal().ask).into_any_element());
             } else if leg.valid {
@@ -1383,29 +1295,26 @@ impl Parsec {
         if sl.valid && covered_sl + sl.sz > abs_size {
             body.push(txt("Stops would total more than the position.", pal().warn).into_any_element());
         }
-        body.push(rule());
+        body.push(rule().into_any_element());
         let can_place = (tp.valid || sl.valid) && !(tp.present && !tp.valid) && !(sl.present && !sl.valid);
         let position = p.clone();
         body.push(
-            div()
-                .flex()
-                .gap_2()
-                .child(button("tpsl-place", "Place", can_place).when(can_place, |b| {
-                    b.on_click(cx.listener(move |this, _, _, cx| {
-                        let tp = this.tpsl_leg(true, &position, cx);
-                        let sl = this.tpsl_leg(false, &position, cx);
-                        this.submit_tpsl(&position, &tp, &sl);
-                        this.panels.tp.px.update(cx, |i, cx| i.clear(cx));
-                        this.panels.sl.px.update(cx, |i, cx| i.clear(cx));
-                        cx.notify();
-                    }))
-                }))
-                .child(button("tpsl-done", "Done", true).on_click(cx.listener(|this, _, window, cx| {
+            actions([
+                button("tpsl-place", "Place", can_place).tone(Tone::Primary).on_click(cx.listener(move |this, _, _, cx| {
+                    let tp = this.tpsl_leg(true, &position, cx);
+                    let sl = this.tpsl_leg(false, &position, cx);
+                    this.submit_tpsl(&position, &tp, &sl);
+                    this.panels.tp.px.update(cx, |i, cx| i.clear(cx));
+                    this.panels.sl.px.update(cx, |i, cx| i.clear(cx));
+                    cx.notify();
+                })),
+                button("tpsl-done", "Done", true).on_click(cx.listener(|this, _, window, cx| {
                     this.panels.tpsl = None;
                     window.focus(&this.root_focus, cx);
                     cx.notify();
-                })))
-                .into_any_element(),
+                })),
+            ])
+            .into_any_element(),
         );
         if let Some((text, error, _)) = self.panels.note.clone().filter(|(_, _, at)| now_ms() - at <= 6_000) {
             body.push(txt(text, if error { pal().ask } else { pal().bid }).into_any_element());
@@ -1413,11 +1322,11 @@ impl Parsec {
         body
     }
 
-    fn leg_row(&self, is_tp: bool, coin: &str, cx: &mut Context<Self>) -> Div {
+    fn leg_row(&self, is_tp: bool, coin: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         let leg = if is_tp { &self.panels.tp } else { &self.panels.sl };
         let (unit_menu, size_menu) = (Popup::LegUnit(is_tp), Popup::LegSizeUnit(is_tp));
         let open = self.open;
-        let units = [("price", false), ("%", true)].map(|(label, pct)| {
+        let units = [("Price", false), ("%", true)].map(|(label, pct)| {
             menu_item(SharedString::from(format!("leg-unit-{is_tp}-{pct}")), label, leg.pct == pct).on_click(cx.listener(move |this, _, _, cx| {
                 this.open = None;
                 this.switch_leg_unit(is_tp, pct, cx);
@@ -1431,22 +1340,18 @@ impl Parsec {
                 cx.notify();
             }))
         });
+        let price_unit = div()
+            .flex_none()
+            .child(suffix(SharedString::from(format!("leg-unit-{is_tp}")), if leg.pct { "%" } else { "Price" }, open == Some(unit_menu)).on_click(cx.listener(move |this, _, w, cx| this.toggle(unit_menu, w, cx))))
+            .when(open == Some(unit_menu), |d| d.child(popup(div().w(px(110.)).on_mouse_down_out(Self::dismiss(cx)).children(units))));
+        let size_unit = div()
+            .flex_none()
+            .child(suffix(SharedString::from(format!("leg-size-{is_tp}")), if leg.sz_coin { coin.to_string() } else { "%".to_string() }, open == Some(size_menu)).on_click(cx.listener(move |this, _, w, cx| this.toggle(size_menu, w, cx))))
+            .when(open == Some(size_menu), |d| d.child(popup(div().w(px(110.)).on_mouse_down_out(Self::dismiss(cx)).children(size_units))));
         div()
             .flex()
-            .items_center()
-            .gap_2()
-            .child(div().w(px(130.)).child(leg.px.clone()))
-            .child(
-                div()
-                    .child(dropdown(SharedString::from(format!("leg-unit-{is_tp}")), if leg.pct { "%" } else { "price" }, 74.).on_click(cx.listener(move |this, _, w, cx| this.toggle(unit_menu, w, cx))))
-                    .when(open == Some(unit_menu), |d| d.child(popup(div().on_mouse_down_out(Self::dismiss(cx)).children(units)))),
-            )
-            .child(div().w(px(100.)).child(leg.sz.clone()))
-            .child(
-                div()
-                    .child(dropdown(SharedString::from(format!("leg-size-{is_tp}")), if leg.sz_coin { coin.to_string() } else { "%".to_string() }, 90.).on_click(cx.listener(move |this, _, w, cx| this.toggle(size_menu, w, cx))))
-                    .when(open == Some(size_menu), |d| d.child(popup(div().on_mouse_down_out(Self::dismiss(cx)).children(size_units)))),
-            )
-            .child(txt(if is_tp { "Take profit" } else { "Stop loss" }, pal().text))
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().child(field(if is_tp { "Take profit" } else { "Stop loss" }, &leg.px, window, cx).child(price_unit)))
+            .child(div().w(px(230.)).flex_none().child(field("Size", &leg.sz, window, cx).child(size_unit)))
     }
 }

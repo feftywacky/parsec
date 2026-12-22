@@ -1,10 +1,11 @@
 use super::Parsec;
 use super::input::{InputEvent, TextInput};
 use super::theme::*;
+use super::widgets::*;
 use crate::model::{Auth, Model, Setup};
 use crate::venue::now_ms;
-use gpui::prelude::FluentBuilder;
 use gpui::*;
+use std::time::Duration;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const READ_ONLY_NOTE: &str = "Dismissing leaves parsec read-only: live market data, no trading.";
@@ -110,6 +111,10 @@ impl Dialogs {
         }
     }
 
+    pub fn lock(&mut self) {
+        (self.unlock_dismissed, self.unlock_attempted) = (true, false);
+    }
+
     fn wipe(&self, cx: &mut Context<Parsec>) {
         for input in [&self.passphrase, &self.master, &self.new_pass, &self.confirm, &self.typed_mainnet, &self.typed_reset] {
             input.update(cx, |i, cx| i.clear(cx));
@@ -118,7 +123,13 @@ impl Dialogs {
 }
 
 pub fn banner(mainnet: bool, suffix: &str) -> Div {
-    txt(format!("{}{suffix}", if mainnet { "MAINNET" } else { "TESTNET" }), if mainnet { pal().ask } else { pal().warn })
+    let tint = if mainnet { pal().ask } else { pal().warn };
+    let label = txt(format!("{}{suffix}", if mainnet { "Mainnet" } else { "Testnet" }), tint);
+    div().flex().child(label.h(px(22.)).px(px(8.)).flex().items_center().rounded(px(4.)).bg(tint.opacity(0.12)).text_size(px(SMALL)))
+}
+
+pub fn actions(buttons: impl IntoIterator<Item = Button>) -> Div {
+    div().flex().gap(px(8.)).mt(px(6.)).children(buttons.into_iter().map(|b| b.height(36.).grow()))
 }
 
 pub fn para(text: impl Into<SharedString>, color: Rgba) -> Div {
@@ -126,7 +137,7 @@ pub fn para(text: impl Into<SharedString>, color: Rgba) -> Div {
 }
 
 pub fn rule() -> Div {
-    div().h(px(1.)).bg(pal().border).my_1()
+    div().h(px(1.)).flex_none().bg(pal().border).my_1()
 }
 
 impl Parsec {
@@ -156,11 +167,11 @@ impl Parsec {
                 let title = if self.dialogs.reset_for_expiry { "Agent Approval Expired" } else { "Reset All Accounts" };
                 (title, 560., self.reset_body(window, cx))
             }
-            None => match self.transfer_modal(cx) {
+            None => match self.transfer_modal(window, cx) {
                 Some(found) => found,
-                None => match self.margin_modal(cx) {
+                None => match self.leverage_modal(cx) {
                     Some(found) => found,
-                    None => self.position_modal(cx)?,
+                    None => self.position_modal(window, cx)?,
                 },
             },
         };
@@ -174,6 +185,18 @@ impl Parsec {
                 .flex()
                 .items_center()
                 .justify_center()
+                .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
+                    if this.drag.is_some() {
+                        this.drag_move(e, window, cx);
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                        this.end_drag();
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .id("modal-body")
@@ -183,15 +206,16 @@ impl Parsec {
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .p_4()
-                        .rounded(px(6.))
+                        .gap(px(10.))
+                        .p(px(20.))
+                        .rounded(px(12.))
                         .bg(pal().popover)
                         .border_1()
                         .border_color(pal().border)
-                        .shadow_lg()
-                        .child(div().text_size(px(16.)).child(title))
-                        .children(body),
+                        .shadow_xl()
+                        .child(div().text_size(px(17.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                        .children(body)
+                        .with_animation(title, Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()), |d, t| d.opacity(t).relative().top(px(10. * (1. - t)))),
                 )
                 .into_any_element(),
         )
@@ -226,34 +250,26 @@ impl Parsec {
         }
         let can_submit = !unlocking && !self.dialogs.passphrase.read(cx).text().is_empty();
         body.push(
-            div()
-                .flex()
-                .gap_2()
-                .child(button("unlock", "Unlock", can_submit).w(px(120.)).when(can_submit, |b| b.on_click(cx.listener(|this, _, _, cx| this.submit_unlock(cx)))))
-                .child(button("later", "Trade later", !unlocking).w(px(120.)).when(!unlocking, |b| {
-                    b.on_click(cx.listener(|this, _, window, cx| {
+            actions([
+                button("unlock", "Unlock", can_submit).tone(Tone::Primary).on_click(cx.listener(|this, _, _, cx| this.submit_unlock(cx))),
+                button("later", "Trade later", !unlocking).on_click(cx.listener(|this, _, window, cx| {
+                    this.dialogs.wipe(cx);
+                    this.dialogs.unlock_dismissed = true;
+                    window.focus(&this.root_focus, cx);
+                    cx.notify();
+                })),
+                button("fresh", "Start fresh...", !unlocking)
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.dialogs.wipe(cx);
-                        this.dialogs.unlock_dismissed = true;
-                        window.focus(&this.root_focus, cx);
+                        this.dialogs.reset_open = true;
+                        this.dialogs.reset_for_expiry = false;
+                        this.dialogs.reset_error = None;
+                        window.focus(&this.dialogs.typed_reset.focus_handle(cx), cx);
                         cx.notify();
                     }))
-                }))
-                .child(
-                    button("fresh", "Start fresh...", !unlocking)
-                        .w(px(120.))
-                        .when(!unlocking, |b| {
-                            b.on_click(cx.listener(|this, _, window, cx| {
-                                this.dialogs.wipe(cx);
-                                this.dialogs.reset_open = true;
-                                this.dialogs.reset_for_expiry = false;
-                                this.dialogs.reset_error = None;
-                                window.focus(&this.dialogs.typed_reset.focus_handle(cx), cx);
-                                cx.notify();
-                            }))
-                        })
-                        .tooltip(tip("Forgot the passphrase? Delete this keystore and approve a new agent wallet.")),
-                )
-                .into_any_element(),
+                    .tooltip("Forgot the passphrase? Delete this keystore and approve a new agent wallet."),
+            ])
+            .into_any_element(),
         );
         body.push(txt(READ_ONLY_NOTE, pal().muted).into_any_element());
         body
@@ -287,10 +303,10 @@ impl Parsec {
             para("parsec does not store your wallet's key. It creates a separate agent wallet, uses your key once to approve it, and stores only the agent key, encrypted. The agent can trade this account but cannot withdraw from it.", pal().text).into_any_element(),
             rule().into_any_element(),
             step("1. Wallet private key").into_any_element(),
-            txt("   Signs one approval, then wiped. Never stored, never sent.", pal().muted).into_any_element(),
+            txt("Signs one approval, then wiped. Never stored, never sent.", pal().muted).into_any_element(),
             d.master.clone().into_any_element(),
             step("2. Choose a keystore passphrase").into_any_element(),
-            para("   A new password. It encrypts the agent key on this machine, and parsec asks for it each time it starts.", pal().muted).into_any_element(),
+            para("A new password. It encrypts the agent key on this machine, and parsec asks for it each time it starts.", pal().muted).into_any_element(),
             d.new_pass.clone().into_any_element(),
             step("3. Confirm that passphrase").into_any_element(),
             d.confirm.clone().into_any_element(),
@@ -301,19 +317,16 @@ impl Parsec {
         }
         body.push(status.into_any_element());
         body.push(
-            div()
-                .flex()
-                .gap_2()
-                .child(button("connect", "Connect account", can_connect).w(px(160.)).when(can_connect, |b| b.on_click(cx.listener(|this, _, _, cx| this.submit_connect(cx)))))
-                .child(button("connect-later", "Later", !working).w(px(120.)).when(!working, |b| {
-                    b.on_click(cx.listener(|this, _, window, cx| {
-                        this.dialogs.wipe(cx);
-                        this.dialogs.connect_dismissed = true;
-                        window.focus(&this.root_focus, cx);
-                        cx.notify();
-                    }))
-                }))
-                .into_any_element(),
+            actions([
+                button("connect", "Connect account", can_connect).tone(Tone::Primary).on_click(cx.listener(|this, _, _, cx| this.submit_connect(cx))),
+                button("connect-later", "Later", !working).on_click(cx.listener(|this, _, window, cx| {
+                    this.dialogs.wipe(cx);
+                    this.dialogs.connect_dismissed = true;
+                    window.focus(&this.root_focus, cx);
+                    cx.notify();
+                })),
+            ])
+            .into_any_element(),
         );
         body
     }
@@ -341,28 +354,24 @@ impl Parsec {
             body.push(para(error.clone(), pal().ask).into_any_element());
         }
         body.push(
-            div()
-                .flex()
-                .gap_2()
-                .child(button("reset", if expiry { "Approve a new agent" } else { "Delete keystores" }, confirmed).w(px(180.)).when(confirmed, |b| {
-                    b.on_click(cx.listener(|this, _, window, cx| {
-                        match this.m.reset() {
-                            Err(error) => this.dialogs.reset_error = Some(if error.is_empty() { "Could not delete the keystores.".into() } else { error }),
-                            Ok(()) => {
-                                this.dialogs.wipe(cx);
-                                let d = &mut this.dialogs;
-                                d.reset_open = false;
-                                d.unlock_attempted = false;
-                                d.unlock_dismissed = false;
-                                d.connect_dismissed = false;
-                                this.m.setup = Setup::Idle;
-                                window.focus(&this.dialogs.master.focus_handle(cx), cx);
-                            }
+            actions([
+                button("reset", if expiry { "Approve a new agent" } else { "Delete keystores" }, confirmed).tone(if expiry { Tone::Primary } else { Tone::Danger }).on_click(cx.listener(|this, _, window, cx| {
+                    match this.m.reset() {
+                        Err(error) => this.dialogs.reset_error = Some(if error.is_empty() { "Could not delete the keystores.".into() } else { error }),
+                        Ok(()) => {
+                            this.dialogs.wipe(cx);
+                            let d = &mut this.dialogs;
+                            d.reset_open = false;
+                            d.unlock_attempted = false;
+                            d.unlock_dismissed = false;
+                            d.connect_dismissed = false;
+                            this.m.setup = Setup::Idle;
+                            window.focus(&this.dialogs.master.focus_handle(cx), cx);
                         }
-                        cx.notify();
-                    }))
-                }))
-                .child(button("reset-cancel", if expiry { "Later" } else { "Cancel" }, true).w(px(120.)).on_click(cx.listener(|this, _, window, cx| {
+                    }
+                    cx.notify();
+                })),
+                button("reset-cancel", if expiry { "Later" } else { "Cancel" }, true).on_click(cx.listener(|this, _, window, cx| {
                     let d = &mut this.dialogs;
                     d.expiry_dismissed |= d.reset_for_expiry;
                     d.reset_open = false;
@@ -370,8 +379,9 @@ impl Parsec {
                     let field = this.dialogs.first_field(&this.m, cx).unwrap_or(this.root_focus.clone());
                     window.focus(&field, cx);
                     cx.notify();
-                })))
-                .into_any_element(),
+                })),
+            ])
+            .into_any_element(),
         );
         body.push(txt(READ_ONLY_NOTE, pal().muted).into_any_element());
         body

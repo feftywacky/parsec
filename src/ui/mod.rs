@@ -1,13 +1,18 @@
 //! UI threading model: everything here runs on GPUI's main thread. Venue events arrive on a
 //! channel drained by a foreground task into `Model`, and every view reads `Model` directly.
 mod chart;
+mod chrome;
 mod dialogs;
+mod icons;
 mod input;
-mod layout;
+pub mod layout;
+mod markets;
 mod panels;
-mod theme;
+pub mod theme;
+mod ticker;
 mod ticket;
 mod transfer;
+mod widgets;
 
 use crate::model::{INTERVALS, Model, ONE_MINUTE};
 use crate::venue::{Event, Venue};
@@ -19,9 +24,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use theme::*;
+use ticker::Ticker;
 use tokio::sync::mpsc::UnboundedReceiver;
+use widgets::*;
 
-actions!(parsec, [Quit, Escape, UseSystemAppearance, UseLightAppearance, UseDarkAppearance]);
+actions!(parsec, [Quit, Escape, FlipAppearance]);
 
 const TICKET_MIN: f32 = 300.;
 const TICKET_MAX: f32 = 640.;
@@ -29,8 +36,13 @@ const BOOK_MIN: f32 = 260.;
 const BOOK_MAX: f32 = 640.;
 const CHART_MIN: f32 = 320.;
 const BOTTOM_MIN: f32 = 120.;
-const MAIN_MIN: f32 = 420.;
-const WINDOW_MIN: (f32, f32) = (900., 560.);
+const TOP_BAR: f32 = 44.;
+const TICKER: f32 = 30.;
+const STATUS: f32 = 26.;
+const MAIN_MIN: f32 = 525.;
+const WINDOW_MIN: (f32, f32) = (900., 680.);
+const TICKER_COINS: usize = 15;
+const RANK_EVERY: Duration = Duration::from_secs(600);
 const PANEL_INSET: f32 = 18.;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -44,7 +56,9 @@ pub enum Popup {
     SlUnit,
     LegUnit(bool),
     LegSizeUnit(bool),
-    Appearance,
+    MarginMode,
+    Interval,
+    Wallet,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,16 +96,28 @@ pub struct Parsec {
     just_closed: Option<(Popup, Instant)>,
     appearance: Appearance,
     prefs_path: PathBuf,
+    ticker: Entity<Ticker>,
+    favorites: Vec<String>,
+    ticker_top: bool,
+    top: (Vec<String>, Option<Instant>),
+    coin_order: Vec<String>,
+    copied: Option<u64>,
+    title_held: bool,
 }
 
 pub fn run(mainnet: bool, keystore: PathBuf) {
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(icons::Icons).run(move |cx: &mut App| {
         input::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("escape", Escape, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         let prefs_path = layout::prefs_path();
-        let appearance = layout::load_prefs(&prefs_path).appearance;
+        let chosen = layout::load_prefs(&prefs_path).appearance;
+        let appearance = chosen.unwrap_or_else(|| Appearance::of(cx.window_appearance()));
+        if chosen.is_none() {
+            let _ = layout::save(&prefs_path, &layout::Prefs { appearance: Some(appearance) });
+        }
         apply_appearance(appearance, cx);
+        cx.set_reduce_motion(prefers_reduced_motion());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -104,10 +130,16 @@ pub fn run(mainnet: bool, keystore: PathBuf) {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(WINDOW_MIN.0), px(WINDOW_MIN.1))),
-            titlebar: Some(TitlebarOptions { title: Some("Parsec".into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some("Parsec".into()), appears_transparent: true, traffic_light_position: Some(point(px(15.), px((TOP_BAR - 14.) / 2.))) }),
+            app_owns_titlebar_drag: true,
             ..Default::default()
         };
-        cx.open_window(options, move |window, cx| cx.new(|cx| Parsec::new(venue, events, keystore, (appearance, prefs_path), window, cx))).detach_and_log_err(cx);
+        cx.open_window(options, move |window, cx| {
+            let parsec = cx.new(|cx| Parsec::new(venue, events, keystore, (appearance, prefs_path), window, cx));
+            let ticker = parsec.read(cx).ticker.clone();
+            cx.new(|_| chrome::Root { parsec, ticker })
+        })
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }
@@ -125,6 +157,7 @@ impl Parsec {
                         this.apply(event, cx);
                     }
                     this.sync_charts();
+                    this.sync_ticker(cx);
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -150,13 +183,11 @@ impl Parsec {
             }
         })
         .detach();
-        cx.observe_window_appearance(window, |this, window, cx| {
-            if set_dark(this.appearance.is_dark(window.appearance())) {
-                cx.refresh_windows();
-            }
-        })
-        .detach();
-        let coin_search = cx.new(|cx| TextInput::new(cx, "Search...", false));
+        let coin_search = cx.new(|cx| TextInput::new(cx, "Search markets", false));
+        let ticker = {
+            let parsec = cx.entity().downgrade();
+            cx.new(|_| Ticker::new(parsec))
+        };
         cx.subscribe(&coin_search, |_, _, _: &input::InputEvent, cx| cx.notify()).detach();
         cx.on_app_quit(|this, _| {
             this.save_layout();
@@ -205,6 +236,13 @@ impl Parsec {
             just_closed: None,
             appearance: prefs.0,
             prefs_path: prefs.1,
+            ticker,
+            favorites: saved.favorites,
+            ticker_top: saved.ticker_top,
+            top: (Vec::new(), None),
+            coin_order: Vec::new(),
+            copied: None,
+            title_held: false,
         };
         parsec.m.tick();
         parsec.focus_dialog(window, cx);
@@ -244,6 +282,7 @@ impl Parsec {
         }
         self.open = if self.open == Some(menu) { None } else { Some(menu) };
         if matches!(self.open, Some(Popup::Coin | Popup::PaneCoin(_))) {
+            self.order_coins();
             self.coin_search.update(cx, |input, cx| input.clear(cx));
             window.focus(&self.coin_search.focus_handle(cx), cx);
         }
@@ -263,7 +302,7 @@ impl Parsec {
             }
             Drag::Leverage => {
                 if let Some(f) = fraction(self.leverage_bounds.get()) {
-                    self.ticket.set_leverage(f, &self.m);
+                    self.ticket.drag_leverage(f, &self.m);
                 }
             }
             Drag::Ticket => self.sizes.ticket = Some((w - x).clamp(TICKET_MIN, TICKET_MAX)),
@@ -271,7 +310,7 @@ impl Parsec {
                 let (ticket, _, _) = self.panel_sizes(w, h);
                 self.sizes.book = Some((w - ticket - x).clamp(BOOK_MIN, BOOK_MAX));
             }
-            Drag::Bottom => self.sizes.bottom = Some((h - y).clamp(BOTTOM_MIN, (h - MAIN_MIN).max(BOTTOM_MIN))),
+            Drag::Bottom => self.sizes.bottom = Some((h - STATUS - y).clamp(BOTTOM_MIN, (h - STATUS - MAIN_MIN).max(BOTTOM_MIN))),
             Drag::PaneCols => {
                 let b = self.grid_bounds.get();
                 if b.size.width > px(0.) {
@@ -302,7 +341,7 @@ impl Parsec {
         let book = self.sizes.book.unwrap_or((w * 0.21).clamp(320., 440.)).clamp(BOOK_MIN, BOOK_MAX);
         let book = book.min(w - CHART_MIN - ticket).max(BOOK_MIN);
         let ticket = ticket.min(w - CHART_MIN - book).max(TICKET_MIN);
-        let bottom = self.sizes.bottom.unwrap_or((h * 0.24).clamp(200., 320.)).clamp(BOTTOM_MIN, (h - MAIN_MIN).max(BOTTOM_MIN));
+        let bottom = self.sizes.bottom.unwrap_or((h * 0.24).clamp(200., 320.)).clamp(BOTTOM_MIN, (h - STATUS - MAIN_MIN).max(BOTTOM_MIN));
         (ticket, book, bottom)
     }
 
@@ -356,7 +395,7 @@ impl Parsec {
                 layout::SavedPane { coin: self.pane_coin(k), interval: INTERVALS[self.panes[k].interval].0.to_string(), log, volume }
             })
             .collect();
-        layout::Saved { panes, active: self.active_pane, sizes: self.sizes }
+        layout::Saved { panes, active: self.active_pane, sizes: self.sizes, favorites: self.favorites.clone(), ticker_top: self.ticker_top }
     }
 
     fn save_layout(&mut self) {
@@ -373,129 +412,46 @@ impl Parsec {
         self.saved_layout = Some(snapshot);
     }
 
-    fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
-        self.open = None;
-        if self.appearance != appearance {
-            self.appearance = appearance;
-            if let Err(e) = layout::save(&self.prefs_path, &layout::Prefs { appearance }) {
-                self.m.notice(1, format!("could not save the appearance setting: {e}"));
-            }
+    fn flip_appearance(&mut self, cx: &mut Context<Self>) {
+        self.appearance = self.appearance.flipped();
+        if let Err(e) = layout::save(&self.prefs_path, &layout::Prefs { appearance: Some(self.appearance) }) {
+            self.m.notice(1, format!("could not save the appearance setting: {e}"));
         }
-        apply_appearance(appearance, cx);
+        apply_appearance(self.appearance, cx);
         cx.notify();
     }
 
-    fn appearance_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let current = self.appearance;
-        div()
-            .child(
-                div()
-                    .id("appearance")
-                    .size(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(3.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(pal().raised))
-                    .tooltip(tip("Appearance: System, Light or Dark"))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle(Popup::Appearance, window, cx)))
-                    .child(
-                        div()
-                            .size(px(12.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(pal().muted)
-                            .child(div().w(px(5.)).h_full().rounded_l(px(5.)).bg(pal().muted)),
-                    ),
-            )
-            .when(self.open == Some(Popup::Appearance), |d| {
-                d.child(popup(div().w(px(120.)).on_mouse_down_out(Self::dismiss(cx)).children(Appearance::ALL.into_iter().map(|option| {
-                    menu_item(SharedString::from(format!("appearance-{}", option.label())), option.label(), option == current)
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_appearance(option, cx)))
-                }))))
-            })
-    }
-
-    fn end_drag(&mut self) {
-        if self.drag.take() == Some(Drag::Leverage) {
-            self.ticket.request_margin_setting(&self.m);
+    fn sync_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.top.1.is_none_or(|at| at.elapsed() > RANK_EVERY) {
+            if self.m.has_contexts() {
+                self.top = (self.m.by_volume().into_iter().take(TICKER_COINS).collect(), Some(Instant::now()));
+            }
         }
+        let favorites = !self.ticker_top && !self.favorites.is_empty();
+        let coins = if favorites { &self.favorites } else { &self.top.0 };
+        let items = coins
+            .iter()
+            .filter_map(|coin| {
+                let ctx = self.m.context(coin)?;
+                let change = if ctx.prev_day_px > 0 { crate::num::change(ctx.prev_day_px, ctx.mark_px) } else { 0 };
+                Some(ticker::Item { coin: coin.clone().into(), price: crate::num::px(ctx.mark_px, self.m.sz_decimals(coin)), change })
+            })
+            .collect();
+        let can_switch = !self.favorites.is_empty();
+        self.ticker.update(cx, |ticker, cx| ticker.set(items, favorites, can_switch, cx));
     }
 
-    fn menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let quotes = self.m.market().is_some_and(|m| m.bid.is_some() || m.ask.is_some());
-        let account = self.m.account.is_some();
-        let conn = |label: &'static str, i: usize, healthy: bool, tooltip: &'static str| {
-            let c = self.m.conn[i];
-            let (dot_color, tint, text) = if !c.seen {
-                (pal().muted, pal().muted, "--".to_string())
-            } else if !c.up {
-                let color = if c.reconnects > 0 { pal().warn } else { pal().ask };
-                (color, color, if c.reconnects > 0 { "retry".into() } else { "down".into() })
-            } else if c.rtt_us == 0 {
-                (if healthy { pal().bid } else { pal().warn }, pal().muted, "--".into())
-            } else {
-                (if healthy { pal().bid } else { pal().warn }, if c.rtt_us > 250_000 { pal().warn } else { pal().text }, format!("{} ms", (c.rtt_us + 500) / 1000))
-            };
-            div()
-                .id(label)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(dot(dot_color))
-                .child(txt(label, pal().muted))
-                .child(slot(text, tint, 56., true))
-                .tooltip(tip(tooltip))
-        };
-        let auth = self.m.auth();
-        let account_label = match auth {
-            crate::model::Auth::NoKeystore => Some("Connect account"),
-            crate::model::Auth::Locked | crate::model::Auth::Failed(_) => Some("Unlock account"),
-            crate::model::Auth::Expired => Some("Agent expired"),
-            _ => None,
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(28.))
-            .px_3()
-            .gap(px(20.))
-            .bg(pal().sunken)
-            .border_b_1()
-            .border_color(pal().canvas)
-            .child(
-                div()
-                    .flex()
-                    .gap_1p5()
-                    .child(txt("Hyperliquid", pal().muted))
-                    .child(txt(if self.m.mainnet { "Mainnet" } else { "Testnet" }, if self.m.mainnet { pal().text } else { pal().warn })),
-            )
-            .child(conn("Market", 0, quotes, "The market data connection and its ping round trip. A quote is about half\nthat old when it arrives. Amber: connected, but no quotes yet."))
-            .child(conn("Account", 1, account, "The account connection and its ping round trip. An order costs the whole\nround trip before its acknowledgement is back. Amber: connected, but the\naccount has not loaded yet."))
-            .child(div().flex_1())
-            .when(self.sizes != layout::Sizes::default(), |d| {
-                d.child(
-                    small_button("reset-layout", "Reset layout")
-                        .tooltip(tip("Put every panel and chart split back to its default size."))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sizes = layout::Sizes::default();
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(self.m.session.is_some(), |d| {
-                d.child(small_button("transfer-button", "Deposit / Withdraw").on_click(cx.listener(|this, _, window, cx| this.open_transfer(window, cx))))
-            })
-            .children(account_label.map(|label| {
-                small_button("account-button", label).on_click(cx.listener(|this, _, window, cx| {
-                    this.dialogs.reopen();
-                    this.focus_dialog(window, cx);
-                    cx.notify();
-                }))
-            }))
-            .child(self.appearance_menu(cx))
+    pub fn switch_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.favorites.is_empty() {
+            return;
+        }
+        self.ticker_top = !self.ticker_top;
+        self.sync_ticker(cx);
+        cx.notify();
+    }
+
+    pub fn end_drag(&mut self) {
+        self.drag = None;
     }
 }
 
@@ -506,9 +462,10 @@ impl Render for Parsec {
         let (w, h) = (f32::from(viewport.width), f32::from(viewport.height));
         let (ticket_w, book_w, bottom_h) = self.panel_sizes(w, h);
         let resizing = self.drag.filter(|d| !matches!(d, Drag::Pct | Drag::Leverage));
-        let menu_bar = self.menu_bar(cx);
+        let top_bar = self.top_bar(window, cx);
+        let status_bar = self.status_bar(window, cx);
         let strip = self.instrument_strip(window, cx);
-        let chart = self.chart_panel(window, cx);
+        let chart = self.chart_panel(w - ticket_w - book_w, cx);
         let side = self.side_panel(book_w - PANEL_INSET, window, cx);
         let ticket = self.ticket_panel(window, cx);
         let bottom = self.bottom_panel(window, cx);
@@ -519,20 +476,13 @@ impl Render for Parsec {
             .size_full()
             .flex()
             .flex_col()
-            .bg(pal().canvas)
-            .text_color(pal().text)
-            .font_family(ui_font().family)
-            .font_weight(FontWeight::MEDIUM)
-            .text_size(px(14.))
-            .on_action(cx.listener(|this, _: &UseSystemAppearance, _, cx| this.set_appearance(Appearance::System, cx)))
-            .on_action(cx.listener(|this, _: &UseLightAppearance, _, cx| this.set_appearance(Appearance::Light, cx)))
-            .on_action(cx.listener(|this, _: &UseDarkAppearance, _, cx| this.set_appearance(Appearance::Dark, cx)))
+            .on_action(cx.listener(|this, _: &FlipAppearance, _, cx| this.flip_appearance(cx)))
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.transfer.open {
                     this.close_transfer(window, cx);
                 }
                 this.open = None;
-                this.ticket.cancel_margin_setting();
+                this.ticket.leverage_draft = None;
                 this.panels.confirm_close = None;
                 this.panels.confirm_all = false;
                 this.panels.tpsl = None;
@@ -566,7 +516,8 @@ impl Render for Parsec {
                     cx.notify();
                 }),
             )
-            .child(menu_bar)
+            .child(top_bar)
+            .child(div().h(px(TICKER)).flex_none())
             .child(strip)
             .child(
                 div()
@@ -581,7 +532,8 @@ impl Render for Parsec {
                     .child(self.splitter("split-ticket", Drag::Ticket, cx).top_0().bottom_0().left(px(w - ticket_w - 3.5))),
             )
             .child(panel().h(px(bottom_h)).flex_none().child(bottom))
-            .child(self.splitter("split-bottom", Drag::Bottom, cx).left_0().right_0().top(px(h - bottom_h - 3.5)))
+            .child(status_bar)
+            .child(self.splitter("split-bottom", Drag::Bottom, cx).left_0().right_0().top(px(h - STATUS - bottom_h - 3.5)))
             .when_some(resizing, |d, drag| {
                 let vertical = matches!(drag, Drag::Book | Drag::Ticket | Drag::PaneCols);
                 d.child(
@@ -612,7 +564,7 @@ impl Parsec {
             .size_full()
             .flex()
             .flex_col()
-            .child(tabs(&["Order Book", "Trades"], self.side_tab, |i| {
+            .child(tabs("side-tabs", &["Order Book", "Trades"], self.side_tab, true, window, |i| {
                 cx.listener(move |this, _, _, cx| {
                     this.side_tab = i;
                     cx.notify();
@@ -622,7 +574,7 @@ impl Parsec {
     }
 
     fn bottom_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let labels = ["Positions", "Open Orders", "Balances", "Trade History", "Funding History", "Order History", "Status"];
+        const LABELS: &[&str] = &["Positions", "Open Orders", "Balances", "Trade History", "Funding History", "Order History", "Status"];
         let width = f32::from(window.viewport_size().width) - PANEL_INSET;
         let body = match self.bottom_tab {
             0 => self.positions_tab(width, window, cx).into_any_element(),
@@ -637,7 +589,7 @@ impl Parsec {
             .size_full()
             .flex()
             .flex_col()
-            .child(tabs(&labels, self.bottom_tab, |i| {
+            .child(tabs("bottom-tabs", LABELS, self.bottom_tab, false, window, |i| {
                 cx.listener(move |this, _, _, cx| {
                     this.bottom_tab = i;
                     cx.notify();
@@ -648,19 +600,32 @@ impl Parsec {
 }
 
 fn apply_appearance(appearance: Appearance, cx: &mut App) {
-    cx.set_window_appearance(appearance.forced());
-    let item = |option: Appearance, action: Box<dyn Action>| MenuItem::Action { name: option.label().into(), action, os_action: None, checked: option == appearance, disabled: false };
-    cx.set_menus([
-        Menu::new("Parsec").items([MenuItem::action("Quit Parsec", Quit)]),
-        Menu::new("View").items([MenuItem::submenu(Menu::new("Appearance").items([
-            item(Appearance::System, Box::new(UseSystemAppearance)),
-            item(Appearance::Light, Box::new(UseLightAppearance)),
-            item(Appearance::Dark, Box::new(UseDarkAppearance)),
-        ]))]),
-    ]);
-    if set_dark(appearance.is_dark(cx.window_appearance())) {
+    cx.set_window_appearance(Some(appearance.window()));
+    let flip = if appearance == Appearance::Dark { "Switch to Light Mode" } else { "Switch to Dark Mode" };
+    cx.set_menus([Menu::new("Parsec").items([MenuItem::action("Quit Parsec", Quit)]), Menu::new("View").items([MenuItem::action(flip, FlipAppearance)])]);
+    if set_dark(appearance == Appearance::Dark) {
         cx.refresh_windows();
     }
+}
+
+fn prefers_reduced_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use std::ffi::{c_char, c_void};
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        type ObjFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        type BoolFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool;
+        let send = objc_msgSend as unsafe extern "C" fn();
+        let (obj_fn, bool_fn): (ObjFn, BoolFn) = (std::mem::transmute(send), std::mem::transmute(send));
+        let workspace = obj_fn(objc_getClass(c"NSWorkspace".as_ptr()), sel_registerName(c"sharedWorkspace".as_ptr()));
+        bool_fn(workspace, sel_registerName(c"accessibilityDisplayShouldReduceMotion".as_ptr()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 fn set_dock_icon() {

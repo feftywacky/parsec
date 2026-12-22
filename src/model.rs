@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use zeroize::Zeroizing;
 
-pub const INTERVALS: [(&str, u64); 11] = [
+pub const INTERVALS: [(&str, u64); 12] = [
     ("1s", 1_000),
     ("5s", 5_000),
     ("10s", 10_000),
@@ -21,6 +21,7 @@ pub const INTERVALS: [(&str, u64); 11] = [
     ("1h", 3_600_000),
     ("4h", 14_400_000),
     ("1d", 86_400_000),
+    ("1w", 604_800_000),
 ];
 pub const FIRST_VENUE: usize = 4;
 pub const ONE_MINUTE: usize = 4;
@@ -66,7 +67,7 @@ pub struct Market {
     pub bbo_time: u64,
     pub ctx: AssetCtx,
     pub trades: VecDeque<Trade>,
-    pub candles: [Vec<Candle>; 11],
+    pub candles: [Vec<Candle>; INTERVALS.len()],
     pub book_clock: FeedClock,
     pub bbo_clock: FeedClock,
     pub ctx_clock: FeedClock,
@@ -420,7 +421,9 @@ pub struct Model {
     pub subs: Vec<Value>,
     pub aggregation: usize,
     pub markets: HashMap<String, Market>,
+    contexts: Vec<AssetCtx>,
     pub session: Option<Arc<Session>>,
+    signed_out: bool,
     unlocking: bool,
     unlock_error: Option<String>,
     pub setup: Setup,
@@ -502,7 +505,9 @@ impl Model {
             subs: Vec::new(),
             aggregation: 0,
             markets: HashMap::new(),
+            contexts: Vec::new(),
             session: None,
+            signed_out: false,
             unlocking: false,
             unlock_error: None,
             setup: Setup::Idle,
@@ -559,6 +564,28 @@ impl Model {
         self.markets.get(&self.coin)
     }
 
+    pub fn context(&self, coin: &str) -> Option<&AssetCtx> {
+        let selected = self.market().filter(|_| coin == self.coin).map(|m| &m.ctx);
+        selected.filter(|c| c.mark_px > 0).or_else(|| self.contexts.get(*self.index.get(coin)?)).filter(|c| c.mark_px > 0)
+    }
+
+    pub fn has_contexts(&self) -> bool {
+        !self.contexts.is_empty() && !self.universe.is_empty()
+    }
+
+    pub fn leverage(&self, coin: &str) -> Option<(u32, bool)> {
+        self.account.as_ref()?;
+        let held = self.position(coin).map(|p| &p.leverage);
+        held.or_else(|| self.asset_data.as_ref().filter(|(c, _)| c == coin).map(|(_, d)| &d.leverage)).filter(|l| l.value > 0).map(|l| (l.value, l.is_cross()))
+    }
+
+    pub fn by_volume(&self) -> Vec<String> {
+        let mut listed: Vec<(i64, &String)> =
+            self.universe.iter().filter(|a| !a.is_delisted).map(|a| (self.context(&a.name).map_or(0, |c| c.day_ntl_vlm), &a.name)).collect();
+        listed.sort_by_key(|(volume, _)| std::cmp::Reverse(*volume));
+        listed.into_iter().map(|(_, name)| name.clone()).collect()
+    }
+
     fn is_perp(&self, coin: &str) -> bool {
         self.universe.is_empty() || self.index.contains_key(coin)
     }
@@ -580,7 +607,11 @@ impl Model {
     }
 
     pub fn apply(&mut self, event: Event) {
+        if self.signed_out && event.is_account() {
+            return;
+        }
         match event {
+            Event::Contexts(contexts) => self.contexts = contexts,
             Event::Meta(universe) => {
                 self.index = universe.iter().enumerate().map(|(i, a)| (a.name.clone(), i)).collect();
                 let start = self.start_coin.take();
@@ -719,7 +750,9 @@ impl Model {
             }
             Event::Rejected { coin, reason } => {
                 self.notice(2, format!("order rejected: {reason}"));
-                self.push_history(Order { coin, status: Status::Rejected, err: reason, ..Order::default() });
+                if !self.signed_out {
+                    self.push_history(Order { coin, status: Status::Rejected, err: reason, ..Order::default() });
+                }
             }
             Event::LeverageSet(refusal) => {
                 if let Some(reason) = refusal {
@@ -739,6 +772,7 @@ impl Model {
             Event::Unlocked(session) => {
                 self.venue.watch_account(session.master_address());
                 self.session = Some(session);
+                self.signed_out = false;
                 self.unlocking = false;
                 self.unlock_error = None;
                 self.setup = Setup::Idle;
@@ -919,6 +953,9 @@ impl Model {
             if !wanted.contains(&payload) {
                 wanted.push(payload);
             }
+        }
+        if !self.coin.is_empty() {
+            wanted.push(json!({"type": "pac"}));
         }
         wanted
     }
@@ -1104,9 +1141,34 @@ impl Model {
         }
     }
 
+    pub fn transferring(&self) -> bool {
+        matches!(self.transfer, Some(Progress::Working(_)))
+    }
+
+    pub fn disconnect(&mut self) {
+        if self.transferring() || self.session.take().is_none() {
+            return;
+        }
+        self.venue.forget_account();
+        self.signed_out = true;
+        self.keystore_header = keystore::Keystore::read(&self.keystore);
+        (self.account, self.account_time, self.spot, self.asset_data, self.fees, self.rate_budget) = (None, 0, None, None, None, None);
+        (self.transfer, self.arbitrum) = (None, None);
+        self.open_orders.clear();
+        self.live.clear();
+        self.history.clear();
+        self.fills.clear();
+        self.fill_ids.clear();
+        self.funding.clear();
+        self.funding_keys.clear();
+        self.conn[1] = Conn::default();
+        self.history_fetched = false;
+        (self.last_account_poll, self.last_slow_poll) = (0, 0);
+    }
+
     pub fn reset(&mut self) -> Result<(), String> {
         if self.session.is_some() || self.unlocking {
-            return Err("cannot reset while an account is unlocked; restart parsec first".into());
+            return Err("cannot reset while an account is unlocked; disconnect it first".into());
         }
         keystore::reset(&self.keystore)?;
         self.keystore_header = None;

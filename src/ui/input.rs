@@ -35,6 +35,7 @@ pub struct TextInput {
     selection: Range<usize>,
     marked: Option<Range<usize>>,
     secret: bool,
+    bare: bool,
     pub disabled: bool,
     layout: Option<(ShapedLine, Bounds<Pixels>)>,
 }
@@ -56,9 +57,16 @@ impl TextInput {
             selection: 0..0,
             marked: None,
             secret,
+            bare: false,
             disabled: false,
             layout: None,
         }
+    }
+
+    pub fn bare(cx: &mut Context<Self>, placeholder: &str) -> Self {
+        let mut input = Self::new(cx, placeholder, false);
+        input.bare = true;
+        input
     }
 
     pub fn text(&self) -> &str {
@@ -279,6 +287,7 @@ impl EntityInputHandler for TextInput {
 
     fn bounds_for_range(&mut self, range: Range<usize>, bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range);
+        let bounds = self.layout.as_ref().map_or(bounds, |(_, at)| *at);
         Some(Bounds::from_corners(
             point(bounds.left() + self.x_for(range.start), bounds.top()),
             point(bounds.left() + self.x_for(range.end), bounds.bottom()),
@@ -302,7 +311,13 @@ impl Render for TextInput {
         let focused = self.focus.is_focused(window);
         let (shown, color) = if self.text.is_empty() { (self.placeholder.to_string(), pal().muted) } else { (self.shown(), pal().text) };
         let selection = self.selection.clone();
-        div()
+        let bare = self.bare;
+        let frame = if bare {
+            div().size_full()
+        } else {
+            div().w_full().h(px(super::widgets::FIELD)).px(px(10.)).rounded(px(6.)).bg(wash(if self.disabled { 0. } else { 0.05 })).border_1().border_color(if focused { pal().accent } else { wash(0.1) })
+        };
+        frame
             .key_context("TextInput")
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
@@ -328,15 +343,8 @@ impl Render for TextInput {
                     this.move_to(offset, cx);
                 }),
             )
-            .w_full()
-            .h(px(24.))
-            .px_2()
             .flex()
             .items_center()
-            .rounded(px(3.))
-            .bg(if self.disabled { pal().bg } else { pal().raised })
-            .border_1()
-            .border_color(if focused { pal().accent } else { pal().border })
             .overflow_hidden()
             .child(
                 canvas(
@@ -349,18 +357,24 @@ impl Render for TextInput {
                     move |bounds, (line, _), window, cx| {
                         let focus = entity.read(cx).focus.clone();
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        entity.update(cx, |input, _| input.layout = Some((line.clone(), bounds)));
-                        let (start, end, empty) = {
-                            let input = entity.read(cx);
-                            (input.x_for(selection.start), input.x_for(selection.end), input.text.is_empty())
-                        };
+                        let slack = bounds.size.width - line.width - px(1.);
+                        let (start, end, empty, at) = entity.update(cx, |input, _| {
+                            input.layout = Some((line.clone(), bounds));
+                            let (start, end) = (input.x_for(selection.start), input.x_for(selection.end));
+                            let shift = if slack >= px(0.) { if bare { slack } else { px(0.) } } else { slack.max(-end) };
+                            let at = bounds + point(shift, px(0.));
+                            input.layout = Some((line.clone(), at));
+                            (start, end, input.text.is_empty(), at)
+                        });
+                        let middle = bounds.center().y;
+                        let caret = |x: Pixels, width: Pixels| Bounds::new(point(at.left() + x, middle - px(8.)), size(width, px(16.)));
                         if focused && !empty && start != end {
-                            window.paint_quad(fill(Bounds::from_corners(point(bounds.left() + start, bounds.top()), point(bounds.left() + end, bounds.bottom())), pal().accent.opacity(0.3)));
+                            window.paint_quad(fill(caret(start, end - start), pal().accent.opacity(0.3)));
                         }
-                        let _ = line.paint(bounds.origin, bounds.size.height, TextAlign::Left, None, window, cx);
+                        let _ = line.paint(at.origin, bounds.size.height, TextAlign::Left, None, window, cx);
                         if focused {
-                            let x = if empty { px(0.) } else { end };
-                            window.paint_quad(fill(Bounds::new(point(bounds.left() + x, bounds.top() + px(2.)), size(px(1.), bounds.size.height - px(4.))), pal().text));
+                            let x = if !empty { end } else if bare { line.width } else { px(0.) };
+                            window.paint_quad(fill(caret(x, px(1.)), pal().text));
                         }
                     },
                 )

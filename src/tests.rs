@@ -2,12 +2,14 @@
 //! keccak implementation that reproduces it. No key here is a real wallet.
 use crate::model::Model;
 use crate::num::{self, SCALE};
-use crate::venue::keystore::{self, Keystore, WRONG_PASSPHRASE};
+use crate::ui::layout;
+use crate::ui::theme::Appearance;
+use crate::venue::keystore::{self, Keystore, SecretKey, WRONG_PASSPHRASE};
 use crate::venue::arbitrum::{self, DepositAuth};
-use crate::venue::sign::{action_hash, approve_agent_digest, parse_address, parse_key, sign_digest, sign_l1, withdraw_digest};
+use crate::venue::sign::{Session, action_hash, approve_agent_digest, parse_address, parse_key, sign_digest, sign_l1, withdraw_digest};
 use crate::venue::wire::{self, AssetInfo, Cancel, CancelAction, LeverageAction, Level, Order, OrderAction, OrderWire, Status};
 use crate::venue::ws::Feed;
-use crate::venue::{Event, Venue};
+use crate::venue::{Event, Progress, Venue};
 use k256::ecdsa::SigningKey;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -330,4 +332,64 @@ fn refused_leverage_change_is_counted_once() {
     let reason = "Isolated position does not have sufficient margin available to decrease leverage.";
     m.apply(Event::LeverageSet(Some(reason.into())));
     assert_eq!(m.margin_refusal, (1, reason.to_string()));
+}
+
+#[test]
+fn market_contexts_start_from_a_snapshot_and_keep_what_a_later_message_leaves_out() {
+    use base64::Engine;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut feed = Feed::new(tx);
+    let message = |dexes: Value| {
+        let packed = miniz_oxide::deflate::compress_to_vec(dexes.to_string().as_bytes(), 6);
+        json!({"channel": "pac", "data": base64::engine::general_purpose::STANDARD.encode(packed)}).to_string()
+    };
+    let mut contexts = || match rx.try_recv() {
+        Ok(Event::Contexts(rows)) => rows.iter().map(|c| (c.mark_px / SCALE, c.prev_day_px / SCALE, c.day_ntl_vlm / SCALE)).collect::<Vec<_>>(),
+        _ => panic!("expected market contexts"),
+    };
+    let full = |mark: &str| json!({"markPx": mark, "prevDayPx": "90", "dayNtlVlm": "5000", "oraclePx": mark, "openInterest": "1", "funding": "0.0"});
+    feed.on_text(&message(json!([["other", [full("7")]], ["", [full("100"), full("20")]]])));
+    assert_eq!(contexts(), [(100, 90, 5000), (20, 90, 5000)]);
+    feed.on_text(&message(json!([["", [{}, {"markPx": "21"}]]])));
+    assert_eq!(contexts(), [(100, 90, 5000), (21, 90, 5000)]);
+}
+
+#[test]
+fn disconnecting_clears_the_account_and_ignores_what_still_arrives_for_it() {
+    let missing = std::env::temp_dir().join(format!("parsec-test-disconnect-{}", std::process::id())).join("keystore-testnet.json");
+    let mut m = Model::new(Venue::offline(false), missing);
+    let state = || -> wire::Clearinghouse {
+        let summary = json!({"accountValue": "10", "totalMarginUsed": "0", "totalNtlPos": "0", "totalRawUsd": "10"});
+        serde_json::from_value(json!({"marginSummary": summary, "crossMarginSummary": summary, "crossMaintenanceMarginUsed": "0", "withdrawable": "10", "assetPositions": [], "time": 5})).unwrap()
+    };
+    m.session = Some(std::sync::Arc::new(Session::new(false, [1; 20], SecretKey::new([1; 32]))));
+    m.account = Some(state());
+    m.apply(Event::OpenOrders(vec![order(1, Status::Open)]));
+    m.apply(Event::Spot { total: SCALE, hold: 0 });
+
+    m.transfer = Some(Progress::Working("sending".into()));
+    m.disconnect();
+    assert!(m.session.is_some(), "a transfer in progress keeps the account connected");
+
+    m.transfer = None;
+    m.disconnect();
+    let signed_out = |m: &Model| m.session.is_none() && m.account.is_none() && m.open_orders.is_empty() && m.spot.is_none();
+    assert!(signed_out(&m));
+    m.apply(Event::Account(state()));
+    m.apply(Event::OpenOrders(vec![order(1, Status::Open)]));
+    m.apply(Event::Spot { total: SCALE, hold: 0 });
+    assert!(signed_out(&m));
+}
+
+#[test]
+fn settings_from_older_versions_still_load() {
+    let prefs = |text: &str| serde_json::from_str::<layout::Prefs>(text).unwrap().appearance;
+    assert!(prefs(r#"{"appearance": "system"}"#).is_none() && prefs("{}").is_none());
+    assert!(prefs(r#"{"appearance": "dark"}"#) == Some(Appearance::Dark) && prefs(r#"{"appearance": "light"}"#) == Some(Appearance::Light));
+
+    let old: layout::Saved = serde_json::from_str(r#"{"panes": [{"coin": "ETH", "interval": "1d"}], "active": 0}"#).unwrap();
+    assert!(old.favorites.is_empty() && !old.ticker_top && old.panes.len() == 1);
+    let saved = layout::Saved { favorites: vec!["SOL".into(), "BTC".into()], ticker_top: true, ..old };
+    assert!(serde_json::from_str::<layout::Saved>(&serde_json::to_string(&saved).unwrap()).unwrap() == saved);
+    assert_eq!(layout::interval_index("1w"), Some(11));
 }

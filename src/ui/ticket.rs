@@ -1,6 +1,8 @@
-use super::dialogs::para;
+use super::dialogs::{actions, para};
+use super::icons;
 use super::input::{InputEvent, TextInput};
 use super::theme::*;
+use super::widgets::*;
 use super::{Drag, Parsec, Popup};
 use crate::model::{
     self, Model, blended_entry, estimated_liquidation, fee_estimate, initial_margin, maintenance_margin,
@@ -129,6 +131,8 @@ struct Submission {
     limit_legs: bool,
 }
 
+const HINT: f32 = 22.;
+
 pub struct Ticket {
     px: Entity<TextInput>,
     sz: Entity<TextInput>,
@@ -150,7 +154,7 @@ pub struct Ticket {
     sl_pct: bool,
     settings_coin: String,
     settings_touched: bool,
-    pending_margin: Option<(String, u32, bool)>,
+    pub leverage_draft: Option<(String, u32)>,
     seen_refusals: u64,
     pub note: Option<(String, bool, u64)>,
 }
@@ -161,10 +165,10 @@ fn max_leverage(m: &Model) -> u32 {
 
 impl Ticket {
     pub fn new(cx: &mut Context<Parsec>) -> Self {
-        let px = cx.new(|cx| TextInput::new(cx, "", false));
-        let sz = cx.new(|cx| TextInput::new(cx, "", false));
-        let tp = cx.new(|cx| TextInput::new(cx, "", false));
-        let sl = cx.new(|cx| TextInput::new(cx, "", false));
+        let px = cx.new(|cx| TextInput::bare(cx, "0"));
+        let sz = cx.new(|cx| TextInput::bare(cx, "0"));
+        let tp = cx.new(|cx| TextInput::bare(cx, "none"));
+        let sl = cx.new(|cx| TextInput::bare(cx, "none"));
         cx.subscribe(&px, |this, input, event: &InputEvent, cx| {
             if let (InputEvent::Edited, Some(v)) = (event, typed(input.read(cx).text())) {
                 this.ticket.px_value = v;
@@ -209,7 +213,7 @@ impl Ticket {
             sl_pct: false,
             settings_coin: String::new(),
             settings_touched: false,
-            pending_margin: None,
+            leverage_draft: None,
             seen_refusals: 0,
             note: None,
         }
@@ -227,30 +231,34 @@ impl Ticket {
         self.pct_slider = pct;
     }
 
-    pub fn set_leverage(&mut self, fraction: f32, m: &Model) {
+    pub fn edit_leverage(&mut self, m: &Model) {
+        self.leverage_draft = Some((m.coin.clone(), self.leverage));
+    }
+
+    pub fn drag_leverage(&mut self, fraction: f32, m: &Model) {
         let max = max_leverage(m);
-        self.leverage = 1 + ((max - 1) as f32 * fraction).round() as u32;
+        if let Some((_, leverage)) = &mut self.leverage_draft {
+            *leverage = 1 + ((max - 1) as f32 * fraction).round() as u32;
+        }
+    }
+
+    fn confirm_leverage(&mut self, m: &Model) {
+        let Some((coin, leverage)) = self.leverage_draft.take().filter(|(coin, _)| *coin == m.coin) else { return };
+        self.leverage = leverage;
         self.settings_touched = true;
+        self.send_margin_setting(&coin, m);
     }
 
-    pub fn request_margin_setting(&mut self, m: &Model) {
-        let coin = m.coin.clone();
-        let position = m.position(&coin).map(|p| (p.leverage.value, p.leverage.is_cross()));
-        let current = position.or_else(|| m.asset_data.as_ref().filter(|(c, _)| *c == coin).map(|(_, d)| (d.leverage.value, d.leverage.is_cross())));
-        if current == Some((self.leverage, self.cross)) {
-            return;
-        }
-        if position.is_some() {
-            self.pending_margin = Some((coin, self.leverage, self.cross));
-        } else {
-            m.set_leverage(&coin, self.leverage, self.cross);
+    fn send_margin_setting(&self, coin: &str, m: &Model) {
+        if m.leverage(coin) != Some((self.leverage, self.cross)) {
+            m.set_leverage(coin, self.leverage, self.cross);
         }
     }
 
-    pub fn cancel_margin_setting(&mut self) {
-        if self.pending_margin.take().is_some() {
-            self.settings_touched = false;
-        }
+    pub fn forget(&mut self) {
+        self.leverage_draft = None;
+        self.settings_touched = false;
+        self.note = None;
     }
 
     fn size_text(&self, entry_ref: i64, szd: u8) -> String {
@@ -286,7 +294,7 @@ impl Ticket {
         }
         self.cross = cross;
         self.settings_touched = true;
-        self.request_margin_setting(m);
+        self.send_margin_setting(&m.coin, m);
     }
 }
 
@@ -295,46 +303,78 @@ fn kv(label: impl Into<SharedString>, value: impl Into<SharedString>, color: Rgb
         .flex()
         .justify_between()
         .gap_2()
-        .h(px(20.))
+        .h(px(22.))
         .items_center()
         .child(txt(label, pal().muted))
         .child(txt(value, color))
 }
 
 impl Parsec {
-    pub fn margin_modal(&mut self, cx: &mut Context<Self>) -> Option<(&'static str, f32, Vec<AnyElement>)> {
-        let (coin, leverage, cross) = self.ticket.pending_margin.clone()?;
-        let Some(p) = self.m.position(&coin).cloned() else {
-            self.ticket.cancel_margin_setting();
+    pub fn leverage_modal(&mut self, cx: &mut Context<Self>) -> Option<(&'static str, f32, Vec<AnyElement>)> {
+        let (coin, leverage) = self.ticket.leverage_draft.clone()?;
+        if coin != self.m.coin {
+            self.ticket.leverage_draft = None;
             return None;
+        }
+        let max = max_leverage(&self.m);
+        let cross = self.ticket.cross;
+        let step = |id: &'static str, label: &'static str, to: u32, enabled: bool, cx: &mut Context<Self>| {
+            button(id, label, enabled).width(CONTROL + 4.).height(CONTROL + 4.).text(16.).on_click(cx.listener(move |this, _, _, cx| {
+                if let Some((_, leverage)) = &mut this.ticket.leverage_draft {
+                    *leverage = to;
+                }
+                cx.notify();
+            }))
         };
-        let szd = self.m.sz_decimals(&coin);
-        let from = p.leverage.value;
-        let effect = match (cross, leverage > from) {
-            (false, true) => format!("The margin already posted stays with the position. Orders that add to it will post 1/{leverage} of their value."),
-            (false, false) => "Hyperliquid refuses this unless the position already holds enough margin for the lower leverage.".to_string(),
-            (true, true) => format!("Less of the account is held against the position. Orders that add to it will post 1/{leverage} of their value."),
-            (true, false) => "More of the account is held against the position. Hyperliquid refuses this if the account cannot cover it.".to_string(),
-        };
-        let body = vec![
-            txt(format!("Change {coin} leverage from {from}x to {leverage}x {}?", if cross { "cross" } else { "isolated" }), pal().text).into_any_element(),
-            para(format!("This applies to your open {} of {} {coin}, not only to new orders. {effect}", if p.szi > 0 { "long" } else { "short" }, num::qty(p.szi.abs(), szd)), pal().muted).into_any_element(),
-            div().h(px(1.)).bg(pal().border).my_1().into_any_element(),
+        let mut body = vec![
+            para(format!("{coin}, {}. This market allows up to {max}x.", if cross { "cross margin" } else { "isolated margin" }), pal().muted).into_any_element(),
             div()
                 .flex()
-                .gap_2()
-                .child(button("leverage-yes", "Change leverage", true).on_click(cx.listener(move |this, _, _, cx| {
-                    this.m.set_leverage(&coin, leverage, cross);
-                    this.ticket.pending_margin = None;
-                    cx.notify();
-                })))
-                .child(button("leverage-no", "Cancel", true).on_click(cx.listener(|this, _, _, cx| {
-                    this.ticket.cancel_margin_setting();
-                    cx.notify();
-                })))
+                .items_center()
+                .justify_center()
+                .gap(px(14.))
+                .py(px(8.))
+                .child(step("leverage-less", "−", leverage.saturating_sub(1).max(1), leverage > 1, cx))
+                .child(div().w(px(110.)).flex().justify_center().text_size(px(34.)).line_height(px(42.)).font_weight(FontWeight::SEMIBOLD).child(format!("{leverage}x")))
+                .child(step("leverage-more", "+", (leverage + 1).min(max), leverage < max, cx))
                 .into_any_element(),
+            div()
+                .flex()
+                .child(slider("leverage", (leverage - 1) as f32 / (max - 1).max(1) as f32, self.leverage_bounds.clone()).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                        this.drag = Some(Drag::Leverage);
+                        this.drag_to(e.position, window.viewport_size(), cx);
+                    }),
+                ))
+                .into_any_element(),
+            div().flex().justify_between().px(px(4.)).text_size(px(SMALL)).text_color(pal().muted).child("1x").child(format!("{max}x")).into_any_element(),
         ];
-        Some(("Change Leverage", 460., body))
+        if let Some(p) = self.m.position(&coin).filter(|p| p.leverage.value != leverage) {
+            let from = p.leverage.value;
+            let effect = match (cross, leverage > from) {
+                (false, true) => format!("The margin already posted stays with the position. Orders that add to it will post 1/{leverage} of their value."),
+                (false, false) => "Hyperliquid refuses this unless the position already holds enough margin for the lower leverage.".to_string(),
+                (true, true) => format!("Less of the account is held against the position. Orders that add to it will post 1/{leverage} of their value."),
+                (true, false) => "More of the account is held against the position. Hyperliquid refuses this if the account cannot cover it.".to_string(),
+            };
+            let held = num::qty(p.szi.abs(), self.m.sz_decimals(&coin));
+            body.push(para(format!("This also changes your open {} of {held} {coin}, from {from}x to {leverage}x. {effect}", if p.szi > 0 { "long" } else { "short" }), pal().warn).into_any_element());
+        }
+        body.push(
+            actions([
+                button("leverage-yes", "Confirm", true).tone(Tone::Primary).on_click(cx.listener(|this, _, _, cx| {
+                    this.ticket.confirm_leverage(&this.m);
+                    cx.notify();
+                })),
+                button("leverage-no", "Cancel", true).on_click(cx.listener(|this, _, _, cx| {
+                    this.ticket.leverage_draft = None;
+                    cx.notify();
+                })),
+            ])
+            .into_any_element(),
+        );
+        Some(("Adjust Leverage", 400., body))
     }
 
     fn submit_order(&mut self, s: Submission, coin: &str, cx: &mut Context<Self>) {
@@ -577,12 +617,13 @@ impl Parsec {
         }
 
         let signed_in = m.session.is_some();
+        let m_locked = m.keystore_header.is_some();
         let data_loading = account && !sizing_ready && !t.reduce_only;
         let margin_and_fee = if margin_required > 0 { margin_required + est_fee } else { 0 };
         let available_blocked = account && !t.reduce_only && have_price && margin_required > 0 && margin_and_fee > available_margin;
         let max_blocked = sizing_ready && !t.reduce_only && max_qty > 0 && final_sz > max_qty;
         let (blocked, blocked_color) = if !account {
-            ((if signed_in { "Loading the account -- orders paused." } else { "Connect an account to trade." }).to_string(), pal().warn)
+            ((if signed_in { "Loading the account -- orders paused." } else { "" }).to_string(), pal().warn)
         } else if data_loading {
             ("Loading account limits -- opening orders are paused.".to_string(), pal().warn)
         } else if !have_price {
@@ -615,14 +656,12 @@ impl Parsec {
             limit_legs: t.tpsl_limit,
         };
 
-        let label_w = 84.;
-        let pair = |a: Stateful<Div>, b: Stateful<Div>| div().flex().gap_2().child(a).child(b);
-        let unit_label: SharedString = if t.size_in_usd { "USDC".into() } else { coin.clone().into() };
         let mid_enabled = mid > 0 && !t.market;
         let usd_unit = t.size_in_usd;
+        let unit_label: SharedString = if usd_unit { "USDC".into() } else { coin.clone().into() };
         let coin_unit_label = coin.clone();
 
-        let leg_block = |input: &Entity<TextInput>, is_tp: bool, pct_unit: bool, leg: &TicketLeg, leverage: u32, cx: &mut Context<Self>| {
+        let leg_block = |input: &Entity<TextInput>, is_tp: bool, pct_unit: bool, leg: &TicketLeg, leverage: u32, window: &Window, cx: &mut Context<Self>| {
             let menu = if is_tp { Popup::TpUnit } else { Popup::SlUnit };
             let rewrite = leg.valid.then(|| (num::px(leg.trigger, szd), pct_text(leg.pct)));
             let hint = if leg.valid {
@@ -638,7 +677,7 @@ impl Parsec {
             } else if leg.present && !leg.error.is_empty() {
                 txt(leg.error, pal().ask)
             } else {
-                txt(if is_tp { "Leave empty for no take profit." } else { "Leave empty for no stop loss." }, pal().muted)
+                txt("", pal().muted)
             };
             let options = [("price", false), ("%", true)].map(|(label, pct)| {
                 let (input, rewrite) = (input.clone(), rewrite.clone());
@@ -655,34 +694,39 @@ impl Parsec {
                     cx.notify();
                 }))
             });
+            let unit = div()
+                .flex_none()
+                .child(suffix(SharedString::from(format!("unit-{is_tp}")), if pct_unit { "%" } else { "Price" }, open == Some(menu)).on_click(cx.listener(move |this, _, w, cx| this.toggle(menu, w, cx))))
+                .when(open == Some(menu), |d| d.child(popup(div().w(px(110.)).on_mouse_down_out(Self::dismiss(cx)).children(options))));
             div()
                 .flex()
                 .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().child(input.clone()))
-                        .child(
-                            div()
-                                .child(dropdown(SharedString::from(format!("unit-{is_tp}")), if pct_unit { "%" } else { "price" }, 80.).on_click(cx.listener(move |this, _, w, cx| this.toggle(menu, w, cx))))
-                                .when(open == Some(menu), |d| d.child(popup(div().on_mouse_down_out(Self::dismiss(cx)).children(options)))),
-                        )
-                        .child(txt(if is_tp { "Take profit" } else { "Stop loss" }, pal().text).w(px(label_w))),
-                )
-                .child(hint.h(px(18.)).text_size(px(12.)).truncate())
+                .child(field(if is_tp { "Take profit" } else { "Stop loss" }, input, window, cx).child(unit))
+                .child(hint.h(px(HINT)).flex_none().text_size(px(SMALL)).truncate())
         };
-        let legs = t.tpsl.then(|| {
-            let tp = leg_block(&t.tp, true, t.tp_pct, &tp_leg, t.leverage, cx);
-            let sl = leg_block(&t.sl, false, t.sl_pct, &sl_leg, t.leverage, cx);
-            div().flex().flex_col().gap_1().child(tp).child(sl)
-        });
+        let tp_block = leg_block(&t.tp, true, t.tp_pct, &tp_leg, t.leverage, window, cx);
+        let sl_block = leg_block(&t.sl, false, t.sl_pct, &sl_leg, t.leverage, window, cx);
+        let (tpsl_open, tpsl_limit) = (t.tpsl, t.tpsl_limit);
+        let legs = div()
+            .flex()
+            .flex_col()
+            .child(tp_block)
+            .child(sl_block)
+            .child(
+                checkbox("tpsl-limit", "Limit orders for TP/SL", tpsl_limit)
+                    .h(px(20.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ticket.tpsl_limit = !this.ticket.tpsl_limit;
+                        cx.notify();
+                    }))
+                    .tooltip(tip("Checked: each leg rests a limit order at its trigger price once\ntriggered (no slippage, may not fill on a gap).\nUnchecked: each leg fires a market order.")),
+            );
+        let legs = unfold("ticket-legs", 2. * (FIELD + HINT) + 20., 10., tpsl_open, legs);
 
         let summary = {
             let usdc = |v: i64| format!("{} USDC", num::usd(v));
             let mut rows = vec![
+                kv(if liq_estimate { "Est. liquidation" } else { "Liquidation price" }, if liq_px > 0 { num::px(liq_px, szd) } else { "--".into() }, if liq_px > 0 { pal().warn } else { pal().muted }).into_any_element(),
                 kv("Order value", usdc(order_value), pal().text).into_any_element(),
                 kv("Margin required", usdc(margin_required), pal().text).into_any_element(),
                 kv("Est. fill price", fill_text, if have_fill_model { pal().text } else { pal().muted }).into_any_element(),
@@ -697,20 +741,6 @@ impl Parsec {
             } else {
                 kv(fee_label, if signed_in { "loading..." } else { "--" }, pal().muted).into_any_element()
             });
-            rows.push(if account {
-                kv("Available margin", usdc(available_margin), if available_margin > 0 { pal().text } else { pal().warn }).into_any_element()
-            } else {
-                kv("Available margin", if signed_in { "loading..." } else { "--" }, pal().muted).into_any_element()
-            });
-            if account && m.positions().next().is_some() {
-                rows.push(
-                    div()
-                        .id("cash")
-                        .child(kv("USDC (cash)", usdc(m.cash_collateral(available_margin)), pal().muted))
-                        .tooltip(tip("Available margin with open P&L stripped out: what would still be\nfree to trade if every open position were marked back to its entry.\nThe line above is what the venue will let an order through on; this\none is the money that is really in the account."))
-                        .into_any_element(),
-                );
-            }
             if max_qty > 0 {
                 let includes_close = existing != 0 && (existing > 0) != is_buy;
                 let label = format!("Max {} {}x{}", if is_buy { "buy" } else { "sell" }, t.leverage, if includes_close { " +close" } else { "" });
@@ -721,16 +751,37 @@ impl Parsec {
                 );
                 rows.push(div().id("max").child(kv(label, format!("{} {coin}", num::qty(max_qty, szd)), pal().text)).tooltip(tip(tooltip)).into_any_element());
             }
-            rows.push(
-                kv(
-                    if liq_estimate { "Est. liquidation" } else { "Liquidation price" },
-                    if liq_px > 0 { num::px(liq_px, szd) } else { "--".into() },
-                    if liq_px > 0 { pal().warn } else { pal().muted },
-                )
-                .into_any_element(),
-            );
             rows
         };
+        let usdc = |v: i64| format!("{} USDC", num::usd(v));
+        let loading = if signed_in { "loading..." } else { "--" };
+        let available_row = if account {
+            kv("Available to trade", usdc(available_margin), if available_margin > 0 { pal().text } else { pal().warn })
+        } else {
+            kv("Available to trade", loading, pal().muted)
+        };
+        let position_row = kv("Current position", format!("{} {coin}", num::qty(existing, szd)), if existing == 0 { pal().muted } else { signed(existing) });
+        let marks = m.marks();
+        let account_rows = marks.map(|marks| {
+            let leverage = if marks.account_value > 0 { num::mul_div(marks.total_ntl_pos, SCALE, marks.account_value) } else { 0 };
+            div()
+                .flex()
+                .flex_col()
+                .child(div().h(px(1.)).flex_none().mt(px(2.)).mb(px(8.)).bg(pal().border))
+                .child(kv("Account value", usdc(marks.account_value), pal().text))
+                .child(
+                    div()
+                        .id("cash")
+                        .child(kv("USDC (cash)", usdc(m.cash_collateral(available_margin)), pal().text))
+                        .tooltip(tip("Available margin with open P&L stripped out: what would still be\nfree to trade if every open position were marked back to its entry.\n\"Available to trade\" is what the venue will let an order through on;\nthis one is the money that is really in the account.")),
+                )
+                .child(
+                    div()
+                        .id("account-leverage")
+                        .child(kv("Account leverage", format!("{}x", num::fixed(leverage, 2, false)), pal().text))
+                        .tooltip(tip("The value of every open position over the account value.")),
+                )
+        });
         let mut warnings = Vec::new();
         if !fill_warning.is_empty() {
             warnings.push(txt(fill_warning, pal().warn).whitespace_normal());
@@ -757,165 +808,121 @@ impl Parsec {
             (None, true) => div(),
         };
         let pct_bounds = self.pct_bounds.clone();
-        let leverage_bounds = self.leverage_bounds.clone();
         let t = &self.ticket;
+        let (cross, mode_open) = (t.cross, open == Some(Popup::MarginMode));
+        let margin_mode = div()
+            .flex_1()
+            .min_w_0()
+            .child(
+                dropdown("margin-mode", if cross { "Cross" } else { "Isolated" }, mode_open)
+                    .height(34.)
+                    .enabled(!only_isolated)
+                    .tooltip(if only_isolated { "This market only allows isolated margin." } else { "Cross shares the whole account as margin. Isolated risks only what one position posts." })
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::MarginMode, w, cx))),
+            )
+            .when(mode_open, |d| {
+                d.child(popup(div().w(px(150.)).on_mouse_down_out(Self::dismiss(cx)).children([("Cross", true), ("Isolated", false)].map(|(label, to_cross)| {
+                    menu_item(label, label, cross == to_cross).on_click(cx.listener(move |this, _, _, cx| {
+                        this.open = None;
+                        this.ticket.set_margin_mode(to_cross, &this.m);
+                        cx.notify();
+                    }))
+                }))))
+            });
+        let leverage = div().flex_1().min_w_0().child(
+            button("ticket-leverage", format!("{}x", t.leverage), true)
+                .active(true)
+                .height(34.)
+                .text(14.)
+                .tooltip("Your leverage on this market. Click to change it.")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ticket.edit_leverage(&this.m);
+                    cx.notify();
+                })),
+        );
+        let mid_button = button("mid", "Mid", mid_enabled).tone(Tone::Ghost).active(mid_enabled).height(24.).text(SMALL).tooltip("Use the middle of the best bid and ask.").on_click(cx.listener(|this, _, _, cx| {
+            let mid = this.m.market().map_or(0, |m| m.mid());
+            if mid > 0 {
+                this.ticket.pick_price(mid, &this.m, cx);
+            }
+            cx.notify();
+        }));
+        let size_unit = div()
+            .flex_none()
+            .child(suffix("size-unit", unit_label, open == Some(Popup::SizeUnit)).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::SizeUnit, w, cx))))
+            .when(open == Some(Popup::SizeUnit), |d| {
+                d.child(popup(div().w(px(130.)).on_mouse_down_out(Self::dismiss(cx)).children([(coin_unit_label, false), ("USDC".to_string(), true)].map(|(label, usd)| {
+                    menu_item(SharedString::from(format!("size-unit-{usd}")), label, usd == usd_unit).on_click(cx.listener(move |this, _, _, cx| {
+                        this.open = None;
+                        this.ticket.set_size_unit(usd, entry_ref, szd, cx);
+                        cx.notify();
+                    }))
+                }))))
+            });
+        let submit = if signed_in {
+            button("submit", if is_buy { "Buy / Long" } else { "Sell / Short" }, !submit_blocked)
+                .tone(if is_buy { Tone::Buy } else { Tone::Sell })
+                .on_click(cx.listener(move |this, _, _, cx| this.submit_order(submission, &submit_coin, cx)))
+        } else {
+            let label = if m_locked { "Unlock account to trade" } else { "Connect account to trade" };
+            button("submit-connect", label, true).tone(Tone::Primary).lead(icons::WALLET).on_click(cx.listener(|this, _, window, cx| this.sign_in(window, cx)))
+        };
         let body = div()
-            .p_3()
+            .p(px(12.))
             .flex()
             .flex_col()
-            .gap_2()
-            .child(pair(
-                segment("cross", "Cross", t.cross, pal().selected, pal().text, !only_isolated).when(!only_isolated, |s| {
-                    s.on_click(cx.listener(|this, _, _, cx| {
-                        this.ticket.set_margin_mode(true, &this.m);
-                        cx.notify();
-                    }))
-                }),
-                segment("isolated", "Isolated", !t.cross, pal().selected, pal().text, !only_isolated).when(!only_isolated, |s| {
-                    s.on_click(cx.listener(|this, _, _, cx| {
-                        this.ticket.set_margin_mode(false, &this.m);
-                        cx.notify();
-                    }))
-                }),
-            ))
-            .child(pair(
-                segment("limit", "Limit", !t.market, pal().selected, pal().text, true).on_click(cx.listener(|this, _, _, cx| {
-                    this.ticket.market = false;
+            .gap(px(10.))
+            .child(div().flex().gap(px(8.)).child(margin_mode).child(leverage))
+            .child(tabs("order-type", &["Market", "Limit"], if t.market { 0 } else { 1 }, true, window, |i| {
+                cx.listener(move |this, _, _, cx| {
+                    this.ticket.market = i == 0;
                     cx.notify();
-                })),
-                segment("market", "Market", t.market, pal().selected, pal().text, true).on_click(cx.listener(|this, _, _, cx| {
-                    this.ticket.market = true;
+                })
+            }))
+            .child(segmented("side", vec!["Buy / Long".into(), "Sell / Short".into()], Some(!is_buy as usize), Some((pal().bid, pal().ask)), 36., |i| {
+                cx.listener(move |this, _, _, cx| {
+                    this.ticket.is_buy = i == 0;
                     cx.notify();
-                })),
-            ))
-            .child(pair(
-                segment("buy", "Buy / Long", is_buy, pal().bid, pal().on_fill, true).on_click(cx.listener(|this, _, _, cx| {
-                    this.ticket.is_buy = true;
-                    cx.notify();
-                })),
-                segment("sell", "Sell / Short", !is_buy, pal().ask, pal().on_fill, true).on_click(cx.listener(|this, _, _, cx| {
-                    this.ticket.is_buy = false;
-                    cx.notify();
-                })),
-            ))
+                })
+            }))
+            .child(div().flex().flex_col().child(available_row).child(position_row))
+            .child(field(if t.market { "Market price" } else { "Price" }, &t.px, window, cx).child(mid_button))
+            .child(field("Size", &t.sz, window, cx).child(size_unit))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(div().flex_1().child(t.px.clone()))
-                    .child(button("mid", "Mid", mid_enabled).w(px(80.)).when(mid_enabled, |b| {
-                        b.on_click(cx.listener(|this, _, _, cx| {
-                            let mid = this.m.market().map_or(0, |m| m.mid());
-                            if mid > 0 {
-                                this.ticket.pick_price(mid, &this.m, cx);
-                            }
-                            cx.notify();
-                        }))
-                    }))
-                    .child(txt("Price", pal().text).w(px(label_w))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().child(t.sz.clone()))
-                    .child(
-                        div()
-                            .child(dropdown("size-unit", unit_label, 80.).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::SizeUnit, w, cx))))
-                            .when(open == Some(Popup::SizeUnit), |d| {
-                                d.child(popup(div().on_mouse_down_out(Self::dismiss(cx)).children([(coin_unit_label.clone(), false), ("USDC".to_string(), true)].map(|(label, usd)| {
-                                    menu_item(SharedString::from(format!("size-unit-{usd}")), label, usd == usd_unit).on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open = None;
-                                        this.ticket.set_size_unit(usd, entry_ref, szd, cx);
-                                        cx.notify();
-                                    }))
-                                }))))
-                            }),
-                    )
-                    .child(txt("Size", pal().text).w(px(label_w))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(slider("pct", t.pct_slider as f32 / 100., format!("{}%", t.pct_slider), pct_bounds).on_mouse_down(
+                    .gap(px(8.))
+                    .child(slider("pct", t.pct_slider as f32 / 100., pct_bounds).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, e: &MouseDownEvent, window, cx| {
                             this.drag = Some(Drag::Pct);
                             this.drag_to(e.position, window.viewport_size(), cx);
+                            this.ticket.set_pct((snap_to_stop(this.ticket.pct_slider as f32 / 100.) * 100.).round() as i64, &this.m, cx);
                         }),
                     ))
-                    .child(txt("% of max", pal().text).w(px(label_w))),
+                    .child(div().w(px(52.)).h(px(26.)).flex_none().flex().items_center().justify_center().rounded(px(6.)).bg(wash(0.05)).child(format!("{}%", t.pct_slider))),
             )
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap_x_3()
-                    .gap_y_1()
+                    .justify_between()
                     .child(checkbox("reduce-only", "Reduce only", t.reduce_only).on_click(cx.listener(|this, _, _, cx| {
                         this.ticket.reduce_only = !this.ticket.reduce_only;
                         cx.notify();
                     })))
-                    .child(checkbox("tpsl-toggle", "TP/SL", t.tpsl).on_click(cx.listener(|this, _, _, cx| {
+                    .child(checkbox("tpsl-toggle", "Take profit / Stop loss", t.tpsl).on_click(cx.listener(|this, _, _, cx| {
                         this.ticket.tpsl = !this.ticket.tpsl;
                         cx.notify();
-                    })))
-                    .when(t.tpsl, |d| {
-                        d.child(
-                            checkbox("tpsl-limit", "Limit TP/SL", t.tpsl_limit)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ticket.tpsl_limit = !this.ticket.tpsl_limit;
-                                    cx.notify();
-                                }))
-                                .tooltip(tip("Checked: each leg rests a limit order at its trigger price once\ntriggered (no slippage, may not fill on a gap).\nUnchecked: each leg fires a market order.")),
-                        )
-                    }),
+                    }))),
             )
-            .children(legs)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        slider("leverage", (t.leverage - 1) as f32 / (max_lev - 1).max(1) as f32, format!("{}x", t.leverage), leverage_bounds).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, e: &MouseDownEvent, window, cx| {
-                                this.drag = Some(Drag::Leverage);
-                                this.drag_to(e.position, window.viewport_size(), cx);
-                            }),
-                        ),
-                    )
-                    .child(txt("Leverage", pal().text).w(px(label_w))),
-            )
-            .child(
-                div()
-                    .id("submit")
-                    .mt_1()
-                    .h(px(34.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .bg(if is_buy { pal().bid } else { pal().ask })
-                    .text_color(pal().on_fill)
-                    .child(if is_buy { "Buy / Long" } else { "Sell / Short" })
-                    .when(submit_blocked, |d| d.opacity(0.45))
-                    .when(!submit_blocked, |d| {
-                        d.cursor_pointer().hover(|s| s.border_1().border_color(pal().text.opacity(0.6))).on_click(cx.listener(move |this, _, _, cx| {
-                            this.submit_order(submission, &submit_coin, cx);
-                        }))
-                    }),
-            )
-            .child(div().h(px(38.)).flex_none().overflow_hidden().text_size(px(13.)).child(status.whitespace_normal()))
+            .child(legs)
+            .child(submit.height(40.).text(14.))
+            .when(signed_in, |d| d.child(div().h(px(36.)).flex_none().overflow_hidden().child(status.whitespace_normal())))
             .child(div().h(px(1.)).flex_none().bg(pal().border))
             .child(div().flex().flex_col().children(summary))
+            .children(account_rows)
             .children(warnings);
         scroll_y("ticket", &self.panels.ticket_y, body).into_any_element()
     }

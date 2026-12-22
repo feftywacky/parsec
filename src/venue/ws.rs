@@ -1,4 +1,4 @@
-use super::wire::{self, Candle, Clearinghouse, Fill, Level, StatusRow, Trade};
+use super::wire::{self, AssetCtx, Candle, Clearinghouse, Fill, Level, StatusRow, Trade};
 use super::{Backoff, Event, Fetch, Venue};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use futures_util::{SinkExt, StreamExt};
@@ -155,16 +155,22 @@ impl Book {
     }
 }
 
+fn inflate(text: &str, limit: usize) -> Option<Value> {
+    let bytes = miniz_oxide::inflate::decompress_to_vec_with_limit(&B64.decode(text).ok()?, limit).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 pub struct Feed {
     tx: UnboundedSender<Event>,
     seen: HashSet<u64>,
     seen_order: VecDeque<u64>,
     books: HashMap<String, Book>,
+    contexts: Vec<Value>,
 }
 
 impl Feed {
     pub fn new(tx: UnboundedSender<Event>) -> Self {
-        Self { tx, seen: HashSet::new(), seen_order: VecDeque::new(), books: HashMap::new() }
+        Self { tx, seen: HashSet::new(), seen_order: VecDeque::new(), books: HashMap::new(), contexts: Vec::new() }
     }
 
     fn is_new_trade(&mut self, tid: u64) -> bool {
@@ -189,6 +195,7 @@ impl Feed {
         let coin = data["coin"].as_str().unwrap_or("").to_string();
         let event = match message["channel"].as_str().unwrap_or("") {
             "l2" => return self.on_l2(data),
+            "pac" => Event::Contexts(self.on_contexts(data)?),
             "bbo" => {
                 let side = |i: usize| data["bbo"].get(i).filter(|l| !l.is_null()).map(|l| level(l, "px", "sz"));
                 Event::Bbo { coin, time: data["time"].as_u64().unwrap_or(0), bid: side(0), ask: side(1) }
@@ -232,6 +239,18 @@ impl Feed {
         None
     }
 
+    fn on_contexts(&mut self, data: &Value) -> Option<Vec<AssetCtx>> {
+        let dexes = inflate(data.as_str()?, 16 << 20)?;
+        let rows = dexes.as_array()?.iter().find(|dex| dex[0] == "")?[1].as_array()?;
+        self.contexts.resize(self.contexts.len().max(rows.len()), json!({}));
+        for (held, row) in self.contexts.iter_mut().zip(rows) {
+            for (key, value) in row.as_object().into_iter().flatten() {
+                held[key.as_str()] = value.clone();
+            }
+        }
+        Some(self.contexts.iter().map(|row| serde_json::from_value(row.clone()).unwrap_or_default()).collect())
+    }
+
     fn on_l2(&mut self, data: &Value) -> Option<String> {
         if let Some(snapshot) = data.get("s") {
             let coin = snapshot["coin"].as_str()?;
@@ -244,9 +263,7 @@ impl Feed {
         let diff = match data.get("u") {
             Some(diff) => diff,
             None => {
-                let compressed = B64.decode(data["c"].as_str()?).ok()?;
-                let bytes = miniz_oxide::inflate::decompress_to_vec_with_limit(&compressed, 1 << 20).ok()?;
-                inflated = serde_json::from_slice::<Value>(&bytes).ok()?;
+                inflated = inflate(data["c"].as_str()?, 1 << 20)?;
                 &inflated
             }
         };
@@ -281,6 +298,7 @@ pub async fn market(mainnet: bool, tx: UnboundedSender<Event>, mut commands: Unb
                 backoff.reset();
                 let _ = tx.send(Event::Conn { user: false, up: true, rtt_us: 0, reconnects: 0 });
                 feed.books.clear();
+                feed.contexts.clear();
                 for payload in &wanted {
                     send(&mut socket, "subscribe", payload).await;
                 }
