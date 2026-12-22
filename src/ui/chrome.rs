@@ -2,6 +2,7 @@ use super::icons::{self, icon};
 use super::ticker::Ticker;
 use super::theme::*;
 use super::widgets::*;
+use super::transfer::whole_cents;
 use super::{Parsec, Popup, STATUS, TICKER, TOP_BAR, layout};
 use crate::model::Auth;
 use crate::num;
@@ -111,7 +112,6 @@ impl Parsec {
             return Some(div().child(pill));
         }
         let copied = self.copied.is_some_and(|at| now_ms().saturating_sub(at) < 1_500);
-        let marks = self.m.marks();
         let usd = |value: Option<i64>| value.map_or("--".to_string(), |v| format!("${}", num::fixed(v, 2, true)));
         let line = |label: &'static str, value: String| div().flex().justify_between().px(px(8.)).h(px(24.)).items_center().child(txt(label, pal().muted)).child(txt(value, pal().text));
         let transferring = self.m.transferring();
@@ -130,8 +130,11 @@ impl Parsec {
                     })),
             )
             .child(separator())
-            .child(line("Account value", usd(marks.map(|m| m.account_value))))
-            .child(line("Withdrawable", usd(marks.map(|m| m.withdrawable.max(0)))))
+            .child(match self.m.spot.filter(|_| self.m.pooled == Some(true)) {
+                Some((total, _)) => line("USDC balance", usd(Some(total))),
+                None => line("Account value", usd(self.m.marks().map(|m| m.account_value))),
+            })
+            .child(line("Withdrawable", usd(self.m.withdrawable().map(whole_cents))))
             .child(separator())
             .child(
                 menu_row("disconnect")

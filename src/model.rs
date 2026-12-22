@@ -428,7 +428,8 @@ pub struct Model {
     unlock_error: Option<String>,
     pub setup: Setup,
     pub transfer: Option<Progress>,
-    pub arbitrum: Option<(i64, u128)>,
+    pub arbitrum: Option<Option<(i64, u128)>>,
+    pub pooled: Option<bool>,
     pub account: Option<Clearinghouse>,
     account_time: u64,
     pub spot: Option<(i64, i64)>,
@@ -513,6 +514,7 @@ impl Model {
             setup: Setup::Idle,
             transfer: None,
             arbitrum: None,
+            pooled: None,
             account: None,
             account_time: 0,
             spot: None,
@@ -680,6 +682,7 @@ impl Model {
                 }
             }
             Event::Spot { total, hold } => self.spot = Some((total, hold)),
+            Event::Pooled(pooled) => self.pooled = Some(pooled),
             Event::AssetData { coin, data } => self.asset_data = Some((coin, data)),
             Event::Fees(fees) => self.fees = Some(fees),
             Event::RateBudget(remaining) => self.rate_budget = Some(remaining),
@@ -784,8 +787,15 @@ impl Model {
             }
             Event::Setup(progress) => self.setup = Setup::Working(progress),
             Event::SetupFailed(reason) => self.setup = Setup::Failed(reason),
-            Event::Transfer(progress) => self.transfer = Some(progress),
-            Event::Arbitrum { usdc, wei } => self.arbitrum = Some((usdc, wei)),
+            Event::Transfer(progress) => {
+                match &progress {
+                    Progress::Working(_) => {}
+                    Progress::Done(text) => self.notice(0, text.clone()),
+                    Progress::Failed(text) => self.notice(2, text.clone()),
+                }
+                self.transfer = Some(progress);
+            }
+            Event::Arbitrum(balances) => self.arbitrum = Some(balances),
         }
     }
 
@@ -886,6 +896,7 @@ impl Model {
         if now - self.last_slow_poll >= 60_000 {
             self.last_slow_poll = now;
             self.venue.fetch(Fetch::Fees(user.clone()));
+            self.venue.fetch(Fetch::Pooled(user.clone()));
             self.venue.fetch(Fetch::RateLimit(user));
         }
     }
@@ -1121,9 +1132,19 @@ impl Model {
         self.venue.connect(self.keystore.clone(), master_key, passphrase);
     }
 
-    pub fn fetch_arbitrum(&self) {
+    pub fn withdrawable(&self) -> Option<i64> {
+        if self.pooled? {
+            self.spot.map(|(total, hold)| (total - hold).min(total).max(0))
+        } else {
+            self.account.as_ref().map(|a| a.withdrawable.max(0))
+        }
+    }
+
+    pub fn fetch_transfer_balances(&mut self) {
         if let Some(session) = &self.session {
+            self.arbitrum = self.arbitrum.filter(Option::is_some);
             self.venue.arbitrum_balances(session.master());
+            self.venue.fetch(Fetch::Pooled(session.master_address()));
         }
     }
 
@@ -1153,7 +1174,7 @@ impl Model {
         self.signed_out = true;
         self.keystore_header = keystore::Keystore::read(&self.keystore);
         (self.account, self.account_time, self.spot, self.asset_data, self.fees, self.rate_budget) = (None, 0, None, None, None, None);
-        (self.transfer, self.arbitrum) = (None, None);
+        (self.transfer, self.arbitrum, self.pooled) = (None, None, None);
         self.open_orders.clear();
         self.live.clear();
         self.history.clear();

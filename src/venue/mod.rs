@@ -43,6 +43,7 @@ pub enum Event {
     Candles { coin: String, interval: String, candles: Vec<Candle>, snapshot: bool },
     Account(Clearinghouse),
     Spot { total: i64, hold: i64 },
+    Pooled(bool),
     AssetData { coin: String, data: AssetData },
     Fees(Fees),
     RateBudget(i64),
@@ -61,7 +62,7 @@ pub enum Event {
     Setup(String),
     SetupFailed(String),
     Transfer(Progress),
-    Arbitrum { usdc: i64, wei: u128 },
+    Arbitrum(Option<(i64, u128)>),
 }
 
 impl Event {
@@ -69,7 +70,7 @@ impl Event {
         use Event::*;
         matches!(
             self,
-            Account(_) | Spot { .. } | AssetData { .. } | Fees(_) | RateBudget(_) | OpenOrders(_) | OrderUpdates(_) | History(_) | Fills(_) | Funding(_) | Conn { user: true, .. } | Arbitrum { .. }
+            Account(_) | Spot { .. } | Pooled(_) | AssetData { .. } | Fees(_) | RateBudget(_) | OpenOrders(_) | OrderUpdates(_) | History(_) | Fills(_) | Funding(_) | Conn { user: true, .. } | Arbitrum(_)
         )
     }
 }
@@ -84,7 +85,7 @@ fn account_key(text: &str, session: &Session) -> Result<SigningKey, String> {
     let key = sign::parse_key(text).map_err(|e| format!("Could not sign: {e}."))?;
     let owner = sign::address_of(key.verifying_key());
     if owner != session.master() {
-        return Err(format!("That key belongs to {}, not this account ({}).", sign::format_address(&owner), session.master_address()));
+        return Err(format!("That key is not for this account. It belongs to {}.", sign::format_address(&owner)));
     }
     Ok(key)
 }
@@ -101,6 +102,7 @@ pub enum Fetch {
     RateLimit(String),
     Fees(String),
     Spot(String),
+    Pooled(String),
 }
 
 pub struct Backoff {
@@ -292,6 +294,10 @@ impl Venue {
                 let usdc = state.balances.iter().find(|b| b.coin == "USDC");
                 Event::Spot { total: usdc.map_or(0, |b| b.total), hold: usdc.map_or(0, |b| b.hold) }
             }
+            Fetch::Pooled(user) => {
+                let mode: String = self.info(json!({"type": "userAbstraction", "user": user})).await?;
+                Event::Pooled(matches!(mode.as_str(), "unifiedAccount" | "portfolioMargin"))
+            }
         })
     }
 
@@ -470,10 +476,16 @@ impl Venue {
 
     async fn read_arbitrum(&self, owner: &[u8; 20]) {
         let chain = if self.mainnet { &arbitrum::MAINNET } else { &arbitrum::TESTNET };
-        match arbitrum::balances(&self.http, chain, owner).await {
-            Ok((usdc, wei)) => self.send_account(Event::Arbitrum { usdc: usdc as i64 * 100, wei }),
-            Err(e) => self.send(Event::Notice(1, format!("Could not read your Arbitrum balance: {e}"))),
+        let mut last = String::new();
+        for _ in 0..3 {
+            match arbitrum::balances(&self.http, chain, owner).await {
+                Ok((usdc, wei)) => return self.send_account(Event::Arbitrum(Some((usdc as i64 * 100, wei)))),
+                Err(e) => last = e,
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        self.send_account(Event::Arbitrum(None));
+        self.send(Event::Notice(1, format!("Could not read your Arbitrum balance: {last}")));
     }
 
     pub fn withdraw(&self, session: Arc<Session>, key: Zeroizing<String>, amount: i64) {
@@ -503,10 +515,13 @@ impl Venue {
         };
         let body = SignedAction { action, nonce: time, signature: SignatureWire::new(&signature), vault_address: None };
         let body = serde_json::to_value(&body).map_err(|e| e.to_string())?;
-        let response = self.post("/exchange", &body).await.map_err(|e| format!("The venue refused the withdrawal: {e}"))?;
+        let response = self
+            .post("/exchange", &body)
+            .await
+            .map_err(|e| format!("Hyperliquid did not confirm the withdrawal ({e}). It may still have gone through, so check your balance before trying again."))?;
         if response["status"] != "ok" {
             let reason = response["response"].as_str().map_or_else(|| response.to_string(), str::to_owned);
-            return Err(format!("The venue refused the withdrawal: {reason}"));
+            return Err(format!("Hyperliquid refused the withdrawal: {reason}"));
         }
         Ok(format!("Withdrawal of {amount_text} USDC submitted. It reaches your Arbitrum wallet in about 5 minutes."))
     }
@@ -531,7 +546,7 @@ impl Venue {
         let report = |text: &str| self.send(Event::Transfer(Progress::Working(text.into())));
         let hash = arbitrum::deposit(&self.http, chain, signing, session.master(), units, report).await?;
         Ok(format!(
-            "Deposit of {} USDC confirmed on Arbitrum ({}). It reaches your perps balance shortly, less Circle's fee.",
+            "Deposit of {} USDC confirmed on Arbitrum ({}). It reaches your Hyperliquid balance shortly, less Circle's fee.",
             arbitrum::usdc_text(units),
             &hash[..10]
         ))

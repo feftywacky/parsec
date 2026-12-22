@@ -3,12 +3,12 @@ use super::sign::{self, Authorization, keccak, word};
 use k256::ecdsa::SigningKey;
 use rand_core::{OsRng, RngCore};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Chain {
     pub id: u64,
-    rpc: &'static str,
-    fees: &'static str,
+    pub rpc: &'static str,
+    pub fees: &'static str,
     pub usdc: [u8; 20],
     pub extension: [u8; 20],
     pub forwarder: [u8; 20],
@@ -35,6 +35,7 @@ pub const TESTNET: Chain = Chain {
 const HYPEREVM_DOMAIN: u64 = 19;
 const FAST_TRANSFER: u64 = 1000;
 const FEE_CEILING: u64 = 2_000_000;
+const CONFIRM_FOR: Duration = Duration::from_secs(120);
 
 const fn address(text: &str) -> [u8; 20] {
     const fn nibble(c: u8) -> u8 {
@@ -72,17 +73,22 @@ pub fn usdc_text(units: u64) -> String {
 }
 
 pub fn eth_text(wei: u128) -> String {
-    format!("{:.5}", wei as f64 / 1e18)
+    let digits = if wei > 0 && wei < 10_000_000_000_000 { 8 } else { 5 };
+    format!("{:.digits$}", wei as f64 / 1e18)
 }
 
 async fn call(http: &reqwest::Client, chain: &Chain, method: &str, params: Value) -> Result<Value, String> {
+    ask(http, chain, method, params).await?
+}
+
+async fn ask(http: &reqwest::Client, chain: &Chain, method: &str, params: Value) -> Result<Result<Value, String>, String> {
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     let response = http.post(chain.rpc).json(&body).send().await.and_then(|r| r.error_for_status()).map_err(|e| format!("Arbitrum: {e}"))?;
     let reply: Value = response.json().await.map_err(|e| format!("Arbitrum: {e}"))?;
-    match reply.get("error") {
+    Ok(match reply.get("error") {
         Some(error) => Err(error["message"].as_str().unwrap_or("request failed").to_string()),
         None => Ok(reply["result"].clone()),
-    }
+    })
 }
 
 fn quantity(value: &Value) -> Result<u128, String> {
@@ -263,17 +269,22 @@ pub async fn deposit(http: &reqwest::Client, chain: &Chain, key: SigningKey, rec
     let tx = Tx { nonce: count as u64, max_fee: price, gas: gas as u64, to: chain.extension, data };
     let raw = sign_tx(chain.id, &key, &tx);
     drop(key);
+    let hash = hex0x(&keccak(&raw));
 
     report("Sending the deposit...");
-    let sent = call(http, chain, "eth_sendRawTransaction", json!([hex0x(&raw)])).await?;
-    let hash = sent.as_str().ok_or("Arbitrum returned no transaction hash")?.to_string();
+    if let Ok(Err(reason)) = ask(http, chain, "eth_sendRawTransaction", json!([hex0x(&raw)])).await {
+        if !reason.contains("already known") {
+            return Err(format!("Arbitrum refused the deposit, so nothing was sent: {reason}"));
+        }
+    }
     report("Waiting for Arbitrum to confirm...");
-    for _ in 0..120 {
+    let sent = Instant::now();
+    while sent.elapsed() < CONFIRM_FOR {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let Ok(receipt) = call(http, chain, "eth_getTransactionReceipt", json!([hash])).await else { continue };
         if !receipt.is_null() {
             return if receipt["status"] == "0x1" { Ok(hash) } else { Err(format!("The deposit transaction {hash} failed on Arbitrum.")) };
         }
     }
-    Err(format!("Sent {hash}, but Arbitrum has not confirmed it yet."))
+    Err(format!("Arbitrum has not confirmed the deposit yet. It may still go through, so look up {hash} before trying again."))
 }

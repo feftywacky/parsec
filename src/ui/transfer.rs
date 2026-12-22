@@ -20,27 +20,46 @@ impl TransferUi {
     pub fn new(cx: &mut Context<Parsec>) -> Self {
         let amount = cx.new(|cx| TextInput::bare(cx, "0.00"));
         let key = cx.new(|cx| TextInput::new(cx, "0x...", true));
-        for input in [&amount, &key] {
-            cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
-        }
+        cx.subscribe(&amount, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Edited) {
+                this.clear_transfer_result();
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&key, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         Self { open: false, withdraw: false, amount, key }
+    }
+
+    pub fn clear_amount(&self, cx: &mut Context<Parsec>) {
+        self.amount.update(cx, |input, cx| input.clear(cx));
     }
 }
 
+pub fn whole_cents(value: i64) -> i64 {
+    value - value % (num::SCALE / 100)
+}
+
 impl Parsec {
-    pub fn open_transfer(&mut self, withdraw: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.transfer.open = true;
+    fn clear_transfer_result(&mut self) {
         if !self.m.transferring() {
-            self.transfer.withdraw = withdraw;
             self.m.transfer = None;
         }
-        self.m.fetch_arbitrum();
+    }
+
+    pub fn open_transfer(&mut self, withdraw: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.transfer.open = true;
+        if self.m.transfer.is_none() {
+            self.transfer.withdraw = withdraw;
+        }
+        self.m.fetch_transfer_balances();
         window.focus(&self.transfer.amount.focus_handle(cx), cx);
         cx.notify();
     }
 
     pub fn close_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.transfer.open = false;
+        self.clear_transfer_result();
         for input in [&self.transfer.amount, &self.transfer.key] {
             input.update(cx, |i, cx| i.clear(cx));
         }
@@ -62,7 +81,7 @@ impl Parsec {
         for input in [&self.transfer.amount, &self.transfer.key] {
             input.update(cx, |i, _| i.disabled = working);
         }
-        let available = if withdraw { self.m.account.as_ref().map(|a| a.withdrawable.max(0)) } else { self.m.arbitrum.map(|(usdc, _)| usdc) };
+        let available = if withdraw { self.m.withdrawable() } else { self.m.arbitrum.flatten().map(|(usdc, _)| usdc) };
         let typed = self.transfer.amount.read(cx).text().trim().to_string();
         let amount = num::input(&typed).filter(|a| *a > 0);
         let fee = if withdraw { num::SCALE } else { num::SCALE / 5 };
@@ -80,26 +99,27 @@ impl Parsec {
         let (verb, route, holdings, terms) = if withdraw {
             (
                 "Withdraw",
-                format!("From your perps balance to your wallet {wallet} on Arbitrum."),
-                available.map_or("Withdrawable: --".into(), |v| format!("Withdrawable: {} USDC", num::fixed(v, 2, true))),
+                format!("From your Hyperliquid balance to your wallet {wallet} on Arbitrum."),
+                available.map_or("Withdrawable: --".into(), |v| format!("Withdrawable: {} USDC", num::fixed(whole_cents(v), 2, true))),
                 "Hyperliquid charges a $1 fee. The USDC reaches your wallet in about 5 minutes.",
             )
         } else {
             (
                 "Deposit",
-                format!("From your wallet {wallet} on Arbitrum to your perps balance, through Circle's CCTP."),
-                self.m.arbitrum.map_or("Reading your Arbitrum wallet...".into(), |(usdc, wei)| {
-                    format!("In your wallet: {} USDC, {} ETH for gas", num::fixed(usdc, 2, true), eth_text(wei))
-                }),
+                format!("From your wallet {wallet} on Arbitrum to your Hyperliquid balance, through Circle's CCTP."),
+                match self.m.arbitrum {
+                    None => "Reading your Arbitrum wallet...".into(),
+                    Some(None) => "Could not read your Arbitrum wallet. Reopen this window to try again.".into(),
+                    Some(Some((usdc, wei))) => format!("In your wallet: {} USDC, {} ETH for gas", num::fixed(whole_cents(usdc), 2, true), eth_text(wei)),
+                },
                 "Circle keeps a 0.20 USDC forwarding fee from the amount, and gas is paid in ETH on Arbitrum. It usually arrives within a few minutes.",
             )
         };
-        let status = match (problem, &self.m.transfer) {
-            (Some(text), _) => Some(txt(text, pal().ask)),
-            (None, Some(Progress::Working(text))) => Some(txt(text.clone(), pal().warn)),
-            (None, Some(Progress::Done(text))) => Some(para(text.clone(), pal().bid)),
-            (None, Some(Progress::Failed(text))) => Some(para(text.clone(), pal().ask)),
-            (None, None) => None,
+        let status = match &self.m.transfer {
+            Some(Progress::Working(text)) => Some(txt(text.clone(), pal().warn)),
+            Some(Progress::Done(text)) => Some(para(text.clone(), pal().bid)),
+            Some(Progress::Failed(text)) => Some(para(text.clone(), pal().ask)),
+            None => problem.map(|text| txt(text, pal().ask)),
         };
         let max = available.map(|v| v - v % 100).filter(|v| *v > 0 && !working);
         let label = match amount.filter(|_| problem.is_none()) {
@@ -126,6 +146,7 @@ impl Parsec {
                 .child(txt("USDC", pal().muted))
                 .child(button("transfer-max", "Max", max.is_some()).tone(Tone::Ghost).active(max.is_some()).height(24.).text(SMALL).on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(max) = max {
+                        this.clear_transfer_result();
                         this.transfer.amount.update(cx, |input, cx| input.set(&num::wire(max), cx));
                     }
                     cx.notify();
@@ -137,7 +158,7 @@ impl Parsec {
             txt("Signs this one transfer, then wiped. Never stored, never sent.", pal().muted).into_any_element(),
             self.transfer.key.clone().into_any_element(),
         ];
-        body.extend(status.map(IntoElement::into_any_element));
+        body.push(div().flex_none().min_h(px(20.)).children(status).into_any_element());
         body.push(
             actions([
                 button("transfer-go", label, ready).tone(Tone::Primary).on_click(cx.listener(move |this, _, _, cx| {

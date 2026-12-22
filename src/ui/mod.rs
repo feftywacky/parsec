@@ -15,7 +15,7 @@ mod transfer;
 mod widgets;
 
 use crate::model::{INTERVALS, Model, ONE_MINUTE};
-use crate::venue::{Event, Venue};
+use crate::venue::{Event, Progress, Venue};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use input::TextInput;
@@ -265,11 +265,15 @@ impl Parsec {
 
     fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
         let before = self.m.notices_pushed;
+        let done = matches!(event, Event::Transfer(Progress::Done(_)));
         self.m.apply(event);
         if self.m.notices_pushed > before {
-            if let Some(notice) = self.m.notices.back().filter(|n| n.level >= 1) {
-                self.ticket.note = Some((notice.text.clone(), true, crate::venue::now_ms()));
+            if let Some(notice) = self.m.notices.back().filter(|n| done || n.level >= 1) {
+                self.ticket.note = Some((notice.text.clone(), !done, crate::venue::now_ms()));
             }
+        }
+        if done {
+            self.transfer.clear_amount(cx);
         }
         self.dialogs.after_event(&self.m, cx);
     }

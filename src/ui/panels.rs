@@ -699,7 +699,7 @@ impl Parsec {
         lines.push(line("Account value", marks.account_value, None));
         lines.push(line("Total margin used", marks.total_margin_used, None));
         lines.push(line("Total notional position", marks.total_ntl_pos, None));
-        lines.push(line("Withdrawable", marks.withdrawable, None));
+        lines.push(line("Withdrawable", if self.m.pooled == Some(true) { self.m.withdrawable().unwrap_or(0) } else { marks.withdrawable }, None));
         let available = self.m.free_collateral(marks.withdrawable);
         lines.push(line("Available margin", available, Some("What can back a new position at the current price. Unrealized profit on open\npositions counts here, so this moves with every tick.")));
         let has_positions = self.m.positions().next().is_some();

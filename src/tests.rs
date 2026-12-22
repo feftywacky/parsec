@@ -393,3 +393,110 @@ fn settings_from_older_versions_still_load() {
     assert!(serde_json::from_str::<layout::Saved>(&serde_json::to_string(&saved).unwrap()).unwrap() == saved);
     assert_eq!(layout::interval_index("1w"), Some(11));
 }
+
+#[test]
+fn withdrawable_follows_the_balance_the_account_mode_draws_on() {
+    let missing = std::env::temp_dir().join(format!("parsec-test-withdrawable-{}", std::process::id())).join("keystore-testnet.json");
+    let mut m = Model::new(Venue::offline(false), missing);
+    let summary = json!({"accountValue": "14", "totalMarginUsed": "14", "totalNtlPos": "0", "totalRawUsd": "14"});
+    let state = json!({"marginSummary": summary, "crossMarginSummary": summary, "crossMaintenanceMarginUsed": "0", "withdrawable": "3", "assetPositions": [], "time": 5});
+    m.apply(Event::Account(serde_json::from_value(state).unwrap()));
+    m.apply(Event::Spot { total: 288 * SCALE, hold: 14 * SCALE });
+    assert_eq!(m.withdrawable(), None, "unknown until the venue reports the account mode");
+    m.apply(Event::Pooled(false));
+    assert_eq!(m.withdrawable(), Some(3 * SCALE));
+    m.apply(Event::Pooled(true));
+    assert_eq!(m.withdrawable(), Some(274 * SCALE));
+    m.apply(Event::Spot { total: 48 * SCALE, hold: -500 * SCALE });
+    assert_eq!(m.withdrawable(), Some(48 * SCALE), "borrowing room is not a balance");
+    m.apply(Event::Spot { total: 5 * SCALE, hold: 9 * SCALE });
+    assert_eq!(m.withdrawable(), Some(0));
+}
+
+#[test]
+fn transfer_results_are_recorded_even_when_nobody_is_looking() {
+    let missing = std::env::temp_dir().join(format!("parsec-test-transfer-{}", std::process::id())).join("keystore-testnet.json");
+    let mut m = Model::new(Venue::offline(false), missing);
+    m.apply(Event::Transfer(Progress::Working("sending".into())));
+    assert!(m.transferring() && m.notices.is_empty());
+    m.apply(Event::Transfer(Progress::Failed("refused".into())));
+    m.apply(Event::Transfer(Progress::Done("confirmed".into())));
+    assert!(!m.transferring());
+    assert_eq!(m.notices.iter().map(|n| (n.level, n.text.as_str())).collect::<Vec<_>>(), [(2, "refused"), (0, "confirmed")]);
+}
+
+type Sent = std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+fn fake_arbitrum(send: fn() -> Option<Value>) -> (arbitrum::Chain, Sent) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url: &'static str = format!("http://{}", listener.local_addr().unwrap()).leak();
+    let seen = Sent::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let (mut first, mut length) = (String::new(), 0);
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let answer = if first.starts_with("GET") {
+                Some(json!([{"finalityThreshold": 1000, "minimumFee": 0, "forwardFee": {"high": 200000}}]))
+            } else {
+                let call: Value = serde_json::from_slice(&body).unwrap();
+                let method = call["method"].as_str().unwrap().to_string();
+                log.lock().unwrap().push((method.clone(), call["params"].clone()));
+                let result = |value: Value| Some(json!({"jsonrpc": "2.0", "id": 1, "result": value}));
+                match method.as_str() {
+                    "eth_chainId" => result(json!("0xa4b1")),
+                    "eth_call" => result(json!("0x4c4b40")),
+                    "eth_getBalance" => result(json!("0x38d7ea4c68000")),
+                    "eth_estimateGas" => result(json!("0x2cb9d")),
+                    "eth_gasPrice" => result(json!("0x1312d00")),
+                    "eth_getTransactionCount" => result(json!("0x3")),
+                    "eth_sendRawTransaction" => send(),
+                    _ => result(json!({"status": "0x1"})),
+                }
+            };
+            if let Some(answer) = answer.map(|a| a.to_string()) {
+                let _ = write!(reader.get_mut(), "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+            }
+        }
+    });
+    (arbitrum::Chain { rpc: url, fees: url, ..arbitrum::MAINNET }, seen)
+}
+
+fn try_deposit(chain: &arbitrum::Chain, amount: u64) -> Result<String, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    runtime.block_on(arbitrum::deposit(&reqwest::Client::new(), chain, test_key(), [0xab; 20], amount, |_| {}))
+}
+
+#[test]
+fn a_deposit_whose_send_got_no_answer_is_followed_to_its_receipt() {
+    let (chain, seen) = fake_arbitrum(|| None);
+    let hash = try_deposit(&chain, 5_000_000).unwrap();
+    let seen = seen.lock().unwrap();
+    let raw = seen.iter().find(|(method, _)| method == "eth_sendRawTransaction").unwrap().1[0].as_str().unwrap().to_string();
+    assert_eq!(hash, format!("0x{}", hex::encode(crate::venue::sign::keccak(&hex::decode(&raw[2..]).unwrap()))));
+    assert_eq!(seen.last().unwrap(), &("eth_getTransactionReceipt".to_string(), json!([hash])));
+}
+
+#[test]
+fn a_refused_deposit_says_nothing_was_sent() {
+    let (chain, seen) = fake_arbitrum(|| Some(json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "nonce too low"}})));
+    assert_eq!(try_deposit(&chain, 5_000_000).unwrap_err(), "Arbitrum refused the deposit, so nothing was sent: nonce too low");
+    assert_eq!(try_deposit(&chain, 5_000_001).unwrap_err(), "Your Arbitrum wallet holds 5 USDC.");
+    assert_eq!(try_deposit(&chain, 200_000).unwrap_err(), "Circle quotes a 0.2 USDC fee for this deposit, so nothing was sent.");
+    assert_eq!(seen.lock().unwrap().iter().filter(|(method, _)| method == "eth_sendRawTransaction").count(), 1);
+}
