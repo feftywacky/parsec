@@ -23,6 +23,9 @@ cargo run --release              # mainnet
 cargo run --release -- --testnet
 ```
 
+To install it as an app with its icon, run `scripts/bundle-macos.sh`. It builds
+`/Applications/Parsec.app`, which you can keep in the Dock.
+
 ## Your keys
 
 On first launch you paste your wallet key once. Parsec uses it to approve a fresh agent
