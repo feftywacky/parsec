@@ -92,7 +92,7 @@ impl Parsec {
                     window.start_window_move();
                 }
             }))
-            .child(icon(icons::MARK, 18., pal().accent))
+            .child(img(if dark { icons::MARK } else { icons::MARK_LIGHT }).w(px(24.)).h(px(18.)).flex_none())
             .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Parsec"))
             .child(div().flex_1())
             .child(actions)

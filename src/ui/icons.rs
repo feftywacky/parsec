@@ -15,7 +15,8 @@ macro_rules! icons {
 }
 
 icons! {
-    MARK: "hyperliquid-logo.svg",
+    MARK: "mark.svg",
+    MARK_LIGHT: "mark-light.svg",
     BARS: "icons/bars.svg",
     CHECK: "icons/check.svg",
     CHEVRON: "icons/chevron.svg",

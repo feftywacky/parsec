@@ -38,8 +38,8 @@ pub struct PanelUi {
 impl PanelUi {
     pub fn new(cx: &mut Context<Parsec>) -> Self {
         let leg = |cx: &mut Context<Parsec>| {
-            let px = cx.new(|cx| TextInput::bare(cx, "none"));
-            let sz = cx.new(|cx| TextInput::bare(cx, "all"));
+            let px = cx.new(|cx| TextInput::trailing(cx, "none"));
+            let sz = cx.new(|cx| TextInput::trailing(cx, "all"));
             cx.subscribe(&px, |_, _, _: &InputEvent, cx| cx.notify()).detach();
             cx.subscribe(&sz, |_, _, _: &InputEvent, cx| cx.notify()).detach();
             Leg { px, pct: false, sz, sz_coin: false }
@@ -322,7 +322,7 @@ impl Parsec {
                     .justify_between()
                     .child(
                         div()
-                            .child(dropdown("step", step_label(step), open == Some(Popup::Step)).height(26.).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::Step, w, cx))))
+                            .child(suffix("step", step_label(step), open == Some(Popup::Step)).height(26.).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::Step, w, cx))))
                             .when(open == Some(Popup::Step), |d| {
                                 d.child(popup(div().w(px(120.)).on_mouse_down_out(Self::dismiss(cx)).children(choices.into_iter().map(|(i, option)| {
                                     menu_item(SharedString::from(format!("step{i}")), step_label(option), option == step).on_click(cx.listener(move |this, _, _, cx| {
@@ -335,7 +335,7 @@ impl Parsec {
                     )
                     .child(
                         div()
-                            .child(dropdown("book-unit", unit.clone(), open == Some(Popup::BookUnit)).height(26.).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::BookUnit, w, cx))))
+                            .child(suffix("book-unit", unit.clone(), open == Some(Popup::BookUnit)).height(26.).on_click(cx.listener(|this, _, w, cx| this.toggle(Popup::BookUnit, w, cx))))
                             .when(open == Some(Popup::BookUnit), |d| {
                                 d.child(popup(div().w(px(120.)).on_mouse_down_out(Self::dismiss(cx)).children([("USDC".to_string(), true), (coin.clone(), false)].into_iter().map(|(label, in_usd)| {
                                     menu_item(SharedString::from(format!("unit-{in_usd}")), label, in_usd == usd).on_click(cx.listener(move |this, _, _, cx| {
@@ -607,11 +607,11 @@ impl Parsec {
             .gap(px(6.))
             .border_b_1()
             .border_color(pal().border.opacity(0.5))
-            .child(small_button(SharedString::from(format!("close-{coin}")), "Close").on_click(cx.listener(move |this, _, _, cx| {
+            .child(small_button(SharedString::from(format!("close-{coin}")), "Close").tone(Tone::Plain).on_click(cx.listener(move |this, _, _, cx| {
                 this.panels.confirm_close = Some(close_coin.clone());
                 cx.notify();
             })))
-            .child(small_button(SharedString::from(format!("tpsl-{coin}")), "TP/SL").on_click(cx.listener(move |this, _, window, cx| {
+            .child(small_button(SharedString::from(format!("tpsl-{coin}")), "TP/SL").tone(Tone::Plain).on_click(cx.listener(move |this, _, window, cx| {
                 if this.panels.tpsl.as_deref() != Some(&tpsl_coin) {
                     for leg in [&this.panels.tp, &this.panels.sl] {
                         leg.px.update(cx, |i, cx| i.clear(cx));
@@ -660,7 +660,7 @@ impl Parsec {
                                         cell(order_size(&o, szd), pal().text, cols[6].1),
                                         if o.orig_sz > 0 { cell(num::qty(o.orig_sz, szd), pal().text, cols[7].1) } else { dash(cols[7].1) },
                                         if o.reduce_only { cell("Yes", pal().text, cols[8].1) } else { dash(cols[8].1) },
-                                        small_button(SharedString::from(format!("cancel-{}", o.oid)), "Cancel")
+                                        small_button(SharedString::from(format!("cancel-{}", o.oid)), "Cancel").tone(Tone::Plain)
                                             .on_click(cx.listener(move |this, _, _, _| this.m.cancel(&target)))
                                             .into_any_element(),
                                     ])
@@ -1212,12 +1212,12 @@ impl Parsec {
             para("Reduce-only triggers. Leave a price blank to skip that leg, a size blank to use the whole position. The dialog stays open, so a scaled exit can be built one tranche at a time. A trigger in % is a move of the position (leverage included); a size in % is a share of the position.", pal().muted).into_any_element(),
             div()
                 .child(
-                    checkbox("tpsl-dialog-limit", "Limit TP/SL", self.panels.limit)
+                    switch("tpsl-dialog-limit", "Limit orders for TP / SL", self.panels.limit)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.panels.limit = !this.panels.limit;
                             cx.notify();
                         }))
-                        .tooltip(tip("Checked: a triggered leg rests a limit order at its trigger price\n(no slippage, but it may not fill on a gap).\nUnchecked: a triggered leg fires a market order.")),
+                        .tooltip(tip("On: a triggered leg rests a limit order at its trigger price\n(no slippage, but it may not fill on a gap).\nOff: a triggered leg fires a market order.")),
                 )
                 .into_any_element(),
             rule().into_any_element(),
@@ -1236,7 +1236,7 @@ impl Parsec {
                     .gap_2()
                     .child(txt(if o.is_tp() { "TP" } else { "SL" }, if o.is_tp() { pal().bid } else { pal().warn }).w(px(24.)))
                     .child(txt(format!("{}   {} {}", num::px(o.trigger_px, szd), order_size(o, szd), if o.sz > 0 { coin.as_str() } else { "" }), pal().text))
-                    .child(small_button(SharedString::from(format!("tpsl-cancel-{}", o.oid)), "Cancel").on_click(cx.listener(move |this, _, _, cx| {
+                    .child(small_button(SharedString::from(format!("tpsl-cancel-{}", o.oid)), "Cancel").tone(Tone::Plain).on_click(cx.listener(move |this, _, _, cx| {
                         this.m.cancel(&target);
                         this.note("Sent: cancel trigger".into(), false);
                         cx.notify();

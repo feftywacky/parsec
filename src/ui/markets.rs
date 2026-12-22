@@ -147,7 +147,8 @@ impl Parsec {
                 .flex()
                 .flex_col()
                 .on_mouse_down_out(Self::dismiss(cx))
-                .child(self.coin_search.clone())
+                .child(div().h(px(FIELD)).flex_none().px(px(10.)).child(self.coin_search.clone()))
+                .child(separator().my_0())
                 .child(div().flex().items_center().h(px(28.)).pl(px(38.)).pr(px(12.)).text_size(px(SMALL)).child(head("Market", 0)).child(head("Price", 1)).child(head("24h", 2)).child(head("Volume", 3)))
                 .child(if n == 0 { txt("No matching markets", pal().muted).px(px(12.)).pb(px(10.)).into_any_element() } else { list.h(px(PICKER_ROW * n.min(13) as f32)).into_any_element() }),
         )

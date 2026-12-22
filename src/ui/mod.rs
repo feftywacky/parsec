@@ -183,7 +183,7 @@ impl Parsec {
             }
         })
         .detach();
-        let coin_search = cx.new(|cx| TextInput::new(cx, "Search markets", false));
+        let coin_search = cx.new(|cx| TextInput::bare(cx, "Search markets"));
         let ticker = {
             let parsec = cx.entity().downgrade();
             cx.new(|_| Ticker::new(parsec))

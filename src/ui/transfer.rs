@@ -18,7 +18,7 @@ pub struct TransferUi {
 
 impl TransferUi {
     pub fn new(cx: &mut Context<Parsec>) -> Self {
-        let amount = cx.new(|cx| TextInput::bare(cx, "0.00"));
+        let amount = cx.new(|cx| TextInput::trailing(cx, "0.00"));
         let key = cx.new(|cx| TextInput::new(cx, "0x...", true));
         cx.subscribe(&amount, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Edited) {
@@ -144,7 +144,7 @@ impl Parsec {
             txt(holdings, pal().muted).into_any_element(),
             field("Amount", &self.transfer.amount, window, cx)
                 .child(txt("USDC", pal().muted))
-                .child(button("transfer-max", "Max", max.is_some()).tone(Tone::Ghost).active(max.is_some()).height(24.).text(SMALL).on_click(cx.listener(move |this, _, _, cx| {
+                .child(button("transfer-max", "Max", max.is_some()).tone(Tone::Link).height(20.).on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(max) = max {
                         this.clear_transfer_result();
                         this.transfer.amount.update(cx, |input, cx| input.set(&num::wire(max), cx));

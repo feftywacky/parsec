@@ -36,6 +36,7 @@ pub struct TextInput {
     marked: Option<Range<usize>>,
     secret: bool,
     bare: bool,
+    trailing: bool,
     pub disabled: bool,
     layout: Option<(ShapedLine, Bounds<Pixels>)>,
 }
@@ -58,6 +59,7 @@ impl TextInput {
             marked: None,
             secret,
             bare: false,
+            trailing: false,
             disabled: false,
             layout: None,
         }
@@ -66,6 +68,12 @@ impl TextInput {
     pub fn bare(cx: &mut Context<Self>, placeholder: &str) -> Self {
         let mut input = Self::new(cx, placeholder, false);
         input.bare = true;
+        input
+    }
+
+    pub fn trailing(cx: &mut Context<Self>, placeholder: &str) -> Self {
+        let mut input = Self::bare(cx, placeholder);
+        input.trailing = true;
         input
     }
 
@@ -311,11 +319,11 @@ impl Render for TextInput {
         let focused = self.focus.is_focused(window);
         let (shown, color) = if self.text.is_empty() { (self.placeholder.to_string(), pal().muted) } else { (self.shown(), pal().text) };
         let selection = self.selection.clone();
-        let bare = self.bare;
-        let frame = if bare {
+        let trailing = self.trailing;
+        let frame = if self.bare {
             div().size_full()
         } else {
-            div().w_full().h(px(super::widgets::FIELD)).px(px(10.)).rounded(px(6.)).bg(wash(if self.disabled { 0. } else { 0.05 })).border_1().border_color(if focused { pal().accent } else { wash(0.1) })
+            div().w_full().h(px(super::widgets::FIELD)).px(px(10.)).rounded(px(6.)).bg(wash(if self.disabled { 0. } else { 0.05 })).border_1().border_color(if focused { pal().accent } else { wash(0.) })
         };
         frame
             .key_context("TextInput")
@@ -348,32 +356,32 @@ impl Render for TextInput {
             .overflow_hidden()
             .child(
                 canvas(
-                    move |bounds, window, _| {
+                    move |_, window, _| {
                         let style = window.text_style();
                         let run = TextRun { len: shown.len(), font: style.font(), color: color.into(), background_color: None, underline: None, strikethrough: None };
                         let size = style.font_size.to_pixels(window.rem_size());
-                        (window.text_system().shape_line(shown.into(), size, &[run], None), bounds)
+                        (window.text_system().shape_line(shown.into(), size, &[run], None), size)
                     },
-                    move |bounds, (line, _), window, cx| {
+                    move |bounds, (line, font), window, cx| {
                         let focus = entity.read(cx).focus.clone();
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                         let slack = bounds.size.width - line.width - px(1.);
                         let (start, end, empty, at) = entity.update(cx, |input, _| {
                             input.layout = Some((line.clone(), bounds));
                             let (start, end) = (input.x_for(selection.start), input.x_for(selection.end));
-                            let shift = if slack >= px(0.) { if bare { slack } else { px(0.) } } else { slack.max(-end) };
+                            let shift = if slack >= px(0.) { if trailing { slack } else { px(0.) } } else { slack.max(-end) };
                             let at = bounds + point(shift, px(0.));
                             input.layout = Some((line.clone(), at));
                             (start, end, input.text.is_empty(), at)
                         });
                         let middle = bounds.center().y;
-                        let caret = |x: Pixels, width: Pixels| Bounds::new(point(at.left() + x, middle - px(8.)), size(width, px(16.)));
+                        let caret = |x: Pixels, width: Pixels| Bounds::new(point(at.left() + x, middle - font * 0.62), size(width, font * 1.24));
                         if focused && !empty && start != end {
                             window.paint_quad(fill(caret(start, end - start), pal().accent.opacity(0.3)));
                         }
                         let _ = line.paint(at.origin, bounds.size.height, TextAlign::Left, None, window, cx);
                         if focused {
-                            let x = if !empty { end } else if bare { line.width } else { px(0.) };
+                            let x = if !empty { end } else if trailing { line.width } else { px(0.) };
                             window.paint_quad(fill(caret(x, px(1.)), pal().text));
                         }
                     },

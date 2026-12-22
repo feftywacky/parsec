@@ -30,25 +30,37 @@ pub enum Tone {
     Neutral,
     Ghost,
     Plain,
+    Bare,
+    Link,
     Danger,
     Buy,
     Sell,
 }
 
 impl Tone {
-    fn colors(self, active: bool) -> (Rgba, Rgba, Rgba, Rgba) {
+    fn colors(self, active: bool, enabled: bool) -> (Rgba, Rgba, Rgba, Rgba) {
         let p = pal();
-        let solid = |c: Rgba| (c, mix(c, p.text, 0.16), c.opacity(0.), p.on_fill);
+        let solid = |c: Rgba| if enabled { (c, mix(c, p.text, 0.16), p.on_fill, p.on_fill) } else { (wash(0.04), wash(0.04), p.muted, p.muted) };
         match self {
             Tone::Primary => solid(p.accent),
             Tone::Buy => solid(p.bid),
             Tone::Sell => solid(p.ask),
-            Tone::Danger => (p.ask.opacity(0.12), p.ask.opacity(0.24), p.ask.opacity(0.35), p.ask),
-            _ if active => (p.accent.opacity(0.14), p.accent.opacity(0.22), p.accent.opacity(0.35), p.accent),
-            Tone::Neutral => (wash(0.05), wash(0.11), wash(0.1), p.text),
-            Tone::Ghost => (wash(0.), wash(0.08), wash(0.), p.muted),
-            Tone::Plain => (wash(0.), wash(0.08), wash(0.), p.text),
+            Tone::Danger => (p.ask.opacity(0.12), p.ask.opacity(0.24), p.ask, p.ask),
+            Tone::Bare => (wash(0.), wash(0.), p.text, p.accent),
+            Tone::Link => (wash(0.), wash(0.), p.accent, p.text),
+            _ if active => (p.accent.opacity(0.14), p.accent.opacity(0.22), p.accent, p.accent),
+            Tone::Neutral => (wash(0.07), wash(0.13), p.text, p.text),
+            Tone::Ghost => (wash(0.), wash(0.08), p.muted, p.text),
+            Tone::Plain => (wash(0.), wash(0.08), p.text, p.text),
         }
+    }
+
+    fn solid(self) -> bool {
+        matches!(self, Tone::Primary | Tone::Buy | Tone::Sell)
+    }
+
+    fn boxed(self) -> bool {
+        !matches!(self, Tone::Bare | Tone::Link)
     }
 }
 
@@ -133,12 +145,14 @@ impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let hovered = window.use_keyed_state(sub(&self.id, "hovered"), cx, |_, _| false);
         let lit = *hovered.read(cx) && self.enabled;
-        let (rest, hover, border, ink) = self.tone.colors(self.active);
-        let ghost = self.tone == Tone::Ghost && !self.active;
+        let (rest, hover, ink, lit_ink) = self.tone.colors(self.active, self.enabled);
+        let quiet = matches!(self.tone, Tone::Neutral | Tone::Ghost | Tone::Plain | Tone::Bare) && !self.active;
         let square = self.label.is_none();
         let nudge = text_nudge(window, self.text);
         let (id, tip_text) = (self.id.clone(), self.tip);
-        let mark = if ghost || matches!(self.tone, Tone::Neutral | Tone::Plain) && !self.active { pal().muted } else { ink };
+        let mark = if quiet { pal().muted } else { ink };
+        let dim = !self.enabled && !self.tone.solid();
+        let pad = if !self.tone.boxed() { 4. } else if self.height < 24. { 8. } else { 12. };
         let chevron = self.chevron.map(|open| {
             icon(icons::CHEVRON, 11., mark).with_spring(sub(&id, "turn"), glide(open), |svg, turn| {
                 svg.with_transformation(Transformation::rotate(radians(std::f32::consts::PI * turn.0)))
@@ -152,18 +166,16 @@ impl RenderOnce for Button {
             .justify_center()
             .gap(px(6.))
             .rounded(px(if self.height < 24. { 4. } else { RADIUS }))
-            .border_1()
-            .border_color(border)
             .text_size(px(self.text))
             .text_color(ink)
             .whitespace_nowrap()
             .map(|d| match (self.width, square) {
                 (Some(width), _) => d.w(px(width)).flex_none(),
                 (None, true) => d.w(px(self.height)).flex_none(),
-                (None, false) => d.px(px(if self.height < 24. { 8. } else { 11. })),
+                (None, false) => d.px(px(pad)),
             })
             .when(self.grow, |d| d.flex_1().min_w_0())
-            .when(!self.enabled, |d| d.opacity(0.45))
+            .when(dim, |d| d.opacity(0.45))
             .children(self.lead.map(|path| icon(path, if square { 15. } else { 13. }, mark)))
             .children(self.label.map(|label| div().min_w_0().overflow_hidden().relative().top(px(nudge)).child(label)))
             .children(chevron)
@@ -178,7 +190,7 @@ impl RenderOnce for Button {
             .when_some(self.click.filter(|_| self.enabled), |d, click| d.on_click(click));
         body.with_spring(sub(&id, "fade"), SpringAnimation::new(FADE).to(lit).with_epsilon(0.01), move |d, phase| {
             let phase = phase.clamp(0.0..=1.0).0;
-            d.bg(mix(rest, hover, phase)).when(ghost, |d| d.text_color(mix(ink, pal().text, phase)))
+            d.bg(mix(rest, hover, phase)).text_color(mix(ink, lit_ink, phase))
         })
     }
 }
@@ -199,7 +211,7 @@ pub fn dropdown(id: impl Into<ElementId>, label: impl Into<SharedString>, open: 
     Button { chevron: Some(open), ..button(id, label, true) }
 }
 
-pub fn segmented<F, L>(id: &'static str, labels: Vec<SharedString>, selected: Option<usize>, fills: Option<(Rgba, Rgba)>, height: f32, on_select: F) -> impl IntoElement
+pub fn segmented<F, L>(id: &'static str, labels: Vec<SharedString>, selected: Option<usize>, tints: Option<(Rgba, Rgba)>, height: f32, on_select: F) -> impl IntoElement
 where
     F: Fn(usize) -> L,
     L: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -207,14 +219,20 @@ where
     let n = labels.len().max(1) as f32;
     let clicks: Vec<L> = (0..labels.len()).map(on_select).collect();
     let shown = selected.is_some();
-    let track = div().h(px(height)).w_full().p(px(2.)).rounded(px(RADIUS)).bg(wash(0.05));
-    track.child(div().relative().size_full().with_spring(id, glide(selected.unwrap_or(0) as f32), move |d, at| {
-        let (fill, ink) = match fills {
-            Some((from, to)) => (mix(from, to, at.clamp(0., 1.)), pal().on_fill),
-            None => (pal().lifted, pal().text),
+    let half = if tints.is_some() { 3. } else { 0. };
+    let cell = move |fill: Rgba| div().size_full().rounded(px(RADIUS)).bg(fill);
+    div().h(px(height)).w_full().relative().child(div().absolute().top_0().bottom_0().left(px(-half)).right(px(-half)).with_spring(id, glide(selected.unwrap_or(0) as f32), move |d, at| {
+        let (fill, ink) = match tints {
+            Some((from, to)) => {
+                let tint = mix(from, to, at.clamp(0., 1.));
+                (tint.opacity(0.18), tint)
+            }
+            None => (wash(0.1), pal().text),
         };
-        d.child(div().absolute().top_0().bottom_0().left(relative(at / n)).w(relative(1. / n)).rounded(px(RADIUS - 1.)).bg(fill).when(!shown, |d| d.opacity(0.))).child(
-            div().absolute().inset_0().flex().children(labels.into_iter().zip(clicks).enumerate().map(|(i, (label, click))| {
+        let pill = div().absolute().top_0().bottom_0().left(relative(at / n)).w(relative(1. / n)).px(px(half)).child(cell(fill)).when(!shown, |d| d.opacity(0.));
+        d.when(tints.is_some(), |d| d.child(div().absolute().inset_0().flex().children(labels.iter().map(|_| div().flex_1().h_full().px(px(half)).child(cell(wash(0.05)))))))
+            .child(pill)
+            .child(div().absolute().inset_0().flex().children(labels.into_iter().zip(clicks).enumerate().map(|(i, (label, click))| {
                 let near = if shown { (1. - (at - i as f32).abs()).clamp(0., 1.) } else { 0. };
                 div()
                     .id((id, i))
@@ -228,8 +246,7 @@ where
                     .when(near < 0.5, |d| d.hover(|s| s.text_color(pal().text)))
                     .on_click(click)
                     .child(label)
-            })),
-        )
+            })))
     }))
 }
 
@@ -274,47 +291,39 @@ where
     }))
 }
 
-pub fn checkbox(id: impl Into<ElementId>, label: &'static str, checked: bool) -> Stateful<Div> {
+pub fn switch(id: impl Into<ElementId>, label: &'static str, on: bool) -> Stateful<Div> {
     let id = id.into();
-    let tick = icon(icons::CHECK, 11., pal().on_fill);
-    let mark = div().size(px(16.)).flex_none().rounded(px(4.)).border_1().flex().items_center().justify_center().with_spring(sub(&id, "tick"), glide(checked), move |d, phase| {
+    let track = div().relative().w(px(26.)).h(px(15.)).flex_none().rounded_full().with_spring(sub(&id, "flip"), glide(on), move |d, phase| {
         let phase = phase.clamp(0.0..=1.0).0;
-        d.bg(mix(pal().accent.opacity(0.), pal().accent, phase))
-            .border_color(mix(pal().faint, pal().accent, phase))
-            .child(tick.with_transformation(Transformation::scale(size(phase, phase)).with_alpha(phase)))
+        d.bg(mix(wash(0.2), pal().accent, phase)).child(div().absolute().top(px(2.)).left(px(2. + 11. * phase)).size(px(11.)).rounded_full().bg(pal().bg))
     });
-    div().id(id).flex().items_center().gap_2().cursor_pointer().text_color(if checked { pal().text } else { pal().muted }).hover(|s| s.text_color(pal().text)).child(mark).child(label)
+    div().id(id).flex().items_center().gap_2().cursor_pointer().whitespace_nowrap().text_color(if on { pal().text } else { pal().muted }).hover(|s| s.text_color(pal().text)).child(track).child(label)
 }
 
-pub fn slider(id: &'static str, fraction: f32, bounds: Rc<Cell<Bounds<Pixels>>>) -> Stateful<Div> {
-    const STOPS: usize = 4;
+pub fn slider(id: &'static str, fraction: f32, tint: Rgba, bounds: Rc<Cell<Bounds<Pixels>>>) -> Stateful<Div> {
+    const TRACK: f32 = 10.;
+    const HANDLE: f32 = 4.;
+    const GAP: f32 = 3.;
     let fraction = fraction.clamp(0., 1.);
-    let stop = |i: usize| {
-        let at = i as f32 / STOPS as f32;
-        let passed = at <= fraction;
-        div().absolute().left(relative(at)).ml(px(-3.)).top(px(7.)).size(px(6.)).rounded_full().bg(if passed { pal().accent } else { pal().faint })
-    };
-    div().id(id).group(id).flex_1().min_w_0().h(px(20.)).px(px(8.)).cursor_pointer().child(
-        div()
-            .relative()
-            .size_full()
-            .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
-            .child(div().absolute().left_0().right_0().top(px(8.)).h(px(4.)).rounded_full().bg(pal().selected))
-            .child(div().absolute().left_0().top(px(8.)).h(px(4.)).w(relative(fraction)).rounded_full().bg(pal().accent))
-            .children((0..=STOPS).map(stop))
-            .child(
-                div()
-                    .absolute()
-                    .left(relative(fraction))
-                    .ml(px(-8.))
-                    .top(px(2.))
-                    .size(px(16.))
-                    .rounded_full()
-                    .bg(pal().bg)
-                    .border_3()
-                    .border_color(pal().accent)
-                    .group_hover(id, |s| s.shadow_md()),
-            ),
+    div().id(id).w_full().h(px(20.)).cursor_pointer().child(
+        canvas(
+            move |b, _, _| bounds.set(b),
+            move |b, _, window, _| {
+                let at = b.left() + (b.size.width - px(HANDLE)) * fraction;
+                let bar = |from: Pixels, to: Pixels, color: Rgba, corners: Corners<Pixels>| {
+                    let track = Bounds::from_corners(point(from, b.center().y - px(TRACK / 2.)), point(to, b.center().y + px(TRACK / 2.)));
+                    (to - from > px(1.)).then(|| fill(track, color).corner_radii(corners))
+                };
+                let (outer, inner) = (px(4.), px(1.5));
+                let done = bar(b.left(), at - px(GAP), tint, Corners { top_left: outer, bottom_left: outer, top_right: inner, bottom_right: inner });
+                let rest = bar(at + px(HANDLE + GAP), b.right(), wash(0.1), Corners { top_left: inner, bottom_left: inner, top_right: outer, bottom_right: outer });
+                let handle = fill(Bounds::new(point(at, b.top()), size(px(HANDLE), b.size.height)), tint).corner_radii(px(HANDLE / 2.));
+                for quad in [done, rest, Some(handle)].into_iter().flatten() {
+                    window.paint_quad(quad);
+                }
+            },
+        )
+        .size_full(),
     )
 }
 
@@ -338,16 +347,39 @@ pub fn field(label: impl Into<SharedString>, input: &Entity<TextInput>, window: 
         .px(px(10.))
         .rounded(px(RADIUS))
         .border_1()
-        .border_color(if focused { pal().accent } else { wash(0.1) })
+        .border_color(if focused { pal().accent } else { wash(0.) })
         .bg(wash(0.05))
-        .when(!disabled, |d| d.cursor(CursorStyle::IBeam).when(!focused, |d| d.hover(|s| s.border_color(pal().faint))))
+        .when(!disabled, |d| d.cursor(CursorStyle::IBeam).when(!focused, |d| d.hover(|s| s.bg(wash(0.08)))))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&handle, cx))
         .child(txt(label, pal().muted).flex_none())
         .child(div().flex_1().min_w_0().h_full().child(input.clone()))
 }
 
+pub fn tile(label: impl Into<SharedString>, input: &Entity<TextInput>, action: impl IntoElement, window: &Window, cx: &App) -> Stateful<Div> {
+    let (focused, disabled) = (input.read(cx).is_focused(window), input.read(cx).disabled);
+    let handle = input.focus_handle(cx);
+    div()
+        .id(("tile", input.entity_id()))
+        .h(px(60.))
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .px(px(11.))
+        .py(px(7.))
+        .rounded(px(RADIUS))
+        .border_1()
+        .border_color(if focused { pal().accent } else { wash(0.) })
+        .bg(wash(0.05))
+        .when(!disabled, |d| d.cursor(CursorStyle::IBeam).when(!focused, |d| d.hover(|s| s.bg(wash(0.08)))))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&handle, cx))
+        .child(div().h(px(18.)).flex().items_center().justify_between().text_size(px(SMALL)).child(txt(label, pal().muted)).child(div().mr(px(-4.)).child(action)))
+        .child(div().h(px(24.)).text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).when(disabled, |d| d.opacity(0.6)).child(input.clone()))
+}
+
 pub fn suffix(id: impl Into<ElementId>, label: impl Into<SharedString>, open: bool) -> Button {
-    dropdown(id, label, open).tone(Tone::Plain).height(26.)
+    dropdown(id, label, open).tone(Tone::Bare).height(20.)
 }
 
 pub fn unfold(id: &'static str, height: f32, gap: f32, open: bool, child: impl IntoElement) -> impl IntoElement {

@@ -1183,7 +1183,7 @@ impl Parsec {
         let more = div()
             .child(
                 dropdown("interval-more", if listed { INTERVAL_LABELS[interval] } else { "More" }, open)
-                    .active(listed)
+                    .tone(if listed { Tone::Neutral } else { Tone::Plain })
                     .width(74.)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle(Popup::Interval, window, cx))),
             )
@@ -1241,6 +1241,7 @@ impl Parsec {
                 .child(txt(name, pal().muted).w(px(62.)).text_size(px(SMALL)))
                 .children(group.map(|i| {
                     button(("interval", i), INTERVAL_LABELS[i], true)
+                        .tone(Tone::Plain)
                         .active(i == current)
                         .width(44.)
                         .height(26.)
@@ -1291,6 +1292,7 @@ impl Parsec {
         let picker = div()
             .child(
                 dropdown(("pane-coin", k), if coin.is_empty() { "--".to_string() } else { coin }, self.open == Some(Popup::PaneCoin(k)))
+                    .tone(Tone::Bare)
                     .height(24.)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.active_pane = k;
@@ -1300,14 +1302,14 @@ impl Parsec {
             )
             .when(self.open == Some(Popup::PaneCoin(k)), |d| d.child(self.coin_popup(Some(k), cx)));
         let close = (k > 0).then(|| {
-            icon_button(("pane-close", k), icons::CLOSE).height(24.).tooltip("Close this chart").on_click(cx.listener(move |this, _, _, cx| {
+            icon_button(("pane-close", k), icons::CLOSE).tone(Tone::Ghost).height(24.).tooltip("Close this chart").on_click(cx.listener(move |this, _, _, cx| {
                 this.close_pane(k);
                 cx.notify();
             }))
         });
         let (auto, log) = self.panes[k].chart.scale();
         let corner = |id: &'static str, label: &'static str, on: bool, tooltip: &'static str| {
-            button((id, k), label, true).active(on).width(20.).height(20.).text(11.).tooltip(tooltip)
+            button((id, k), label, true).tone(Tone::Ghost).active(on).width(20.).height(20.).text(11.).tooltip(tooltip)
         };
         let scale = div()
             .absolute()
