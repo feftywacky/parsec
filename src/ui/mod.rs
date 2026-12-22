@@ -29,7 +29,9 @@ const BOOK_MIN: f32 = 260.;
 const BOOK_MAX: f32 = 640.;
 const CHART_MIN: f32 = 320.;
 const BOTTOM_MIN: f32 = 120.;
-const MAIN_MIN: f32 = 300.;
+const MAIN_MIN: f32 = 420.;
+const WINDOW_MIN: (f32, f32) = (900., 560.);
+const PANEL_INSET: f32 = 18.;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Popup {
@@ -101,6 +103,7 @@ pub fn run(mainnet: bool, keystore: PathBuf) {
         let bounds = cx.primary_display().map(|d| d.visible_bounds()).unwrap_or_else(|| Bounds::centered(None, size(px(1440.), px(900.)), cx));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(WINDOW_MIN.0), px(WINDOW_MIN.1))),
             titlebar: Some(TitlebarOptions { title: Some("Parsec".into()), ..Default::default() }),
             ..Default::default()
         };
@@ -506,7 +509,7 @@ impl Render for Parsec {
         let menu_bar = self.menu_bar(cx);
         let strip = self.instrument_strip(window, cx);
         let chart = self.chart_panel(window, cx);
-        let side = self.side_panel(cx);
+        let side = self.side_panel(book_w - PANEL_INSET, window, cx);
         let ticket = self.ticket_panel(window, cx);
         let bottom = self.bottom_panel(window, cx);
         let modal = self.modal(window, cx);
@@ -603,8 +606,8 @@ impl Render for Parsec {
 }
 
 impl Parsec {
-    fn side_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let body = if self.side_tab == 0 { self.book(cx).into_any_element() } else { self.trades(cx).into_any_element() };
+    fn side_panel(&mut self, width: f32, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let body = if self.side_tab == 0 { self.book(width, window, cx).into_any_element() } else { self.trades(width, cx).into_any_element() };
         div()
             .size_full()
             .flex()
@@ -620,13 +623,14 @@ impl Parsec {
 
     fn bottom_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let labels = ["Positions", "Open Orders", "Balances", "Trade History", "Funding History", "Order History", "Status"];
+        let width = f32::from(window.viewport_size().width) - PANEL_INSET;
         let body = match self.bottom_tab {
-            0 => self.positions_tab(window, cx).into_any_element(),
-            1 => self.open_orders(cx).into_any_element(),
+            0 => self.positions_tab(width, window, cx).into_any_element(),
+            1 => self.open_orders(width, cx).into_any_element(),
             2 => self.balances().into_any_element(),
-            3 => self.fills_tab(cx).into_any_element(),
-            4 => self.funding_tab(cx).into_any_element(),
-            5 => self.history_tab(cx).into_any_element(),
+            3 => self.fills_tab(width, cx).into_any_element(),
+            4 => self.funding_tab(width, cx).into_any_element(),
+            5 => self.history_tab(width, cx).into_any_element(),
             _ => self.status_tab().into_any_element(),
         };
         div()

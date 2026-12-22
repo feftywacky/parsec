@@ -176,7 +176,11 @@ impl Parsec {
                 .justify_center()
                 .child(
                     div()
+                        .id("modal-body")
                         .w(px(width))
+                        .max_w(relative(0.95))
+                        .max_h(relative(0.95))
+                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .gap_2()

@@ -142,6 +142,8 @@ pub fn set_dark(dark: bool) -> bool {
     DARK_ACTIVE.swap(dark, std::sync::atomic::Ordering::Relaxed) != dark
 }
 
+pub const COLUMN_GAP: f32 = 8.;
+
 pub fn signed(value: i64) -> Rgba {
     if value >= 0 { pal().bid } else { pal().ask }
 }
@@ -287,6 +289,50 @@ pub fn slider(id: &'static str, fraction: f32, label: String, bounds: std::rc::R
 
 pub fn panel() -> Div {
     div().flex().flex_col().overflow_hidden().border_1().border_color(pal().canvas).bg(pal().bg)
+}
+
+pub fn fit_columns<const N: usize>(available: f32, cols: [(&'static str, f32, f32); N]) -> [(&'static str, f32); N] {
+    let gaps = COLUMN_GAP * N.saturating_sub(1) as f32;
+    let (full, least) = cols.iter().fold((gaps, gaps), |(f, l), c| (f + c.1, l + c.2));
+    let keep = if full > least { ((available - least) / (full - least)).clamp(0., 1.) } else { 1. };
+    cols.map(|(name, width, min)| (name, min + (width - min) * keep))
+}
+
+pub fn columns_width(cols: &[(&'static str, f32)]) -> f32 {
+    cols.iter().map(|c| c.1).sum::<f32>() + COLUMN_GAP * cols.len().saturating_sub(1) as f32
+}
+
+pub fn scroll_bar(handle: &ScrollHandle, axis: Axis) -> impl IntoElement + use<> {
+    let handle = handle.clone();
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let (track, hidden, offset) = match axis {
+                Axis::Horizontal => (f32::from(b.size.width), f32::from(handle.max_offset().x), f32::from(handle.offset().x)),
+                Axis::Vertical => (f32::from(b.size.height), f32::from(handle.max_offset().y), f32::from(handle.offset().y)),
+            };
+            if hidden <= 1. || track <= 0. {
+                return;
+            }
+            let length = (track * track / (track + hidden)).max(24.).min(track);
+            let start = (-offset / hidden).clamp(0., 1.) * (track - length);
+            let thumb = match axis {
+                Axis::Horizontal => Bounds::new(point(b.left() + px(start), b.bottom() - px(4.)), size(px(length), px(4.))),
+                Axis::Vertical => Bounds::new(point(b.right() - px(4.), b.top() + px(start)), size(px(4.), px(length))),
+            };
+            window.paint_quad(fill(thumb, pal().muted.opacity(0.5)).corner_radii(px(2.)));
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+pub fn scroll_y(id: &'static str, handle: &ScrollHandle, child: impl IntoElement) -> Div {
+    div()
+        .size_full()
+        .relative()
+        .child(div().id(id).size_full().overflow_y_scroll().restrict_scroll_to_axis().track_scroll(handle).child(child))
+        .child(scroll_bar(handle, Axis::Vertical))
 }
 
 pub fn popup(child: impl IntoElement) -> Deferred {

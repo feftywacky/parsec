@@ -1024,6 +1024,9 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
     }
     let mut lx = x0 + 10.;
     for (key, value) in ["O", "H", "L", "C"].iter().zip(&values) {
+        if lx + value_w + 20. > x1 {
+            break;
+        }
         lx += draw(window, cx, key, lx, ly2, pal().muted.into()) + 4.;
         draw(window, cx, value, lx, ly2, tint);
         lx += value_w + 10.;
@@ -1178,8 +1181,10 @@ impl Parsec {
             .flex()
             .flex_none()
             .items_center()
+            .flex_wrap()
             .gap_0p5()
-            .h(px(30.))
+            .min_h(px(30.))
+            .py(px(3.))
             .px_2()
             .border_b_1()
             .border_color(pal().border)
@@ -1212,10 +1217,10 @@ impl Parsec {
                 s.measure.armed = !s.measure.armed;
                 cx.notify();
             })))
-            .child(div().flex_1())
             .child(
                 div()
                     .id("add-pane")
+                    .ml_auto()
                     .px_1p5()
                     .h(px(20.))
                     .flex()

@@ -630,9 +630,9 @@ impl Parsec {
                 let verb = if leg.pnl >= 0 { "gain" } else { "loss" };
                 let (px_s, pct_s, move_s, pnl_s) = (num::px(leg.trigger, szd), num::pct(leg.pct, 2), num::pct(leg.px_pct, 2), num::usd(leg.pnl.abs()));
                 let text = if leverage > 1 {
-                    format!("= {px_s} ({pct_s} at {leverage}x -- {move_s} move) -- {verb} {pnl_s}")
+                    format!("= {px_s} ({pct_s}, {move_s} move) {verb} {pnl_s}")
                 } else {
-                    format!("= {px_s} ({pct_s}) -- {verb} {pnl_s}")
+                    format!("= {px_s} ({pct_s}) {verb} {pnl_s}")
                 };
                 txt(text, color)
             } else if leg.present && !leg.error.is_empty() {
@@ -759,10 +759,7 @@ impl Parsec {
         let pct_bounds = self.pct_bounds.clone();
         let leverage_bounds = self.leverage_bounds.clone();
         let t = &self.ticket;
-        div()
-            .id("ticket")
-            .size_full()
-            .overflow_y_scroll()
+        let body = div()
             .p_3()
             .flex()
             .flex_col()
@@ -856,8 +853,10 @@ impl Parsec {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_3()
+                    .gap_x_3()
+                    .gap_y_1()
                     .child(checkbox("reduce-only", "Reduce only", t.reduce_only).on_click(cx.listener(|this, _, _, cx| {
                         this.ticket.reduce_only = !this.ticket.reduce_only;
                         cx.notify();
@@ -917,7 +916,7 @@ impl Parsec {
             .child(div().h(px(38.)).flex_none().overflow_hidden().text_size(px(13.)).child(status.whitespace_normal()))
             .child(div().h(px(1.)).flex_none().bg(pal().border))
             .child(div().flex().flex_col().children(summary))
-            .children(warnings)
-            .into_any_element()
+            .children(warnings);
+        scroll_y("ticket", &self.panels.ticket_y, body).into_any_element()
     }
 }

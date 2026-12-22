@@ -28,6 +28,9 @@ pub struct PanelUi {
     pub note: Option<(String, bool, u64)>,
     price: (String, usize),
     ladder: Rc<Cell<Bounds<Pixels>>>,
+    table_x: [ScrollHandle; 7],
+    panel_y: ScrollHandle,
+    pub ticket_y: ScrollHandle,
 }
 
 impl PanelUi {
@@ -49,6 +52,9 @@ impl PanelUi {
             note: None,
             price: (String::new(), 0),
             ladder: Rc::default(),
+            table_x: Default::default(),
+            panel_y: ScrollHandle::new(),
+            ticket_y: ScrollHandle::new(),
         }
     }
 }
@@ -115,6 +121,7 @@ fn dash(width: f32) -> AnyElement {
 }
 
 const SIDE_BAR: f32 = 3.;
+const ACTIONS_W: f32 = 104.;
 
 fn market_cell(p: &Position, width: f32) -> AnyElement {
     let side = if p.szi > 0 { pal().bid } else { pal().ask };
@@ -134,19 +141,34 @@ fn market_cell(p: &Position, width: f32) -> AnyElement {
 }
 
 fn row(cells: Vec<AnyElement>) -> Div {
-    div().flex().items_center().h(px(22.)).gap_2().border_b_1().border_color(pal().border.opacity(0.5)).children(cells)
+    div().flex().items_center().h(px(22.)).gap(px(COLUMN_GAP)).border_b_1().border_color(pal().border.opacity(0.5)).children(cells)
 }
 
 fn header(cols: &[(&'static str, f32)]) -> Div {
     div()
         .flex()
         .h(px(22.))
-        .gap_2()
+        .flex_none()
+        .gap(px(COLUMN_GAP))
         .items_center()
         .border_b_1()
         .border_color(pal().border)
         .text_color(pal().muted)
         .children(cols.iter().map(|(name, width)| cell(*name, pal().muted, *width)))
+}
+
+fn table(handle: &ScrollHandle, cols: &[(&'static str, f32)], mut list: UniformList) -> Div {
+    list.style().restrict_scroll_to_axis = Some(true);
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(
+            div().id("table-x").size_full().overflow_x_scroll().restrict_scroll_to_axis().track_scroll(handle).child(
+                div().w(px(columns_width(cols))).min_w_full().h_full().flex().flex_col().child(header(cols)).child(list.flex_1()),
+            ),
+        )
+        .child(scroll_bar(handle, Axis::Horizontal))
 }
 
 fn empty(text: &'static str) -> AnyElement {
@@ -185,7 +207,7 @@ fn step_label(step: i64) -> String {
 
 impl Parsec {
     pub fn instrument_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let strip = div().flex().flex_none().items_center().h(px(52.)).px_3().gap(px(28.)).bg(pal().bg).border_1().border_color(pal().canvas);
+        let strip = div().flex().flex_none().flex_wrap().items_center().min_h(px(52.)).py(px(5.)).px_3().gap_x(px(28.)).gap_y(px(4.)).bg(pal().bg).border_1().border_color(pal().canvas);
         if self.m.universe.is_empty() {
             return strip.child(txt("loading markets...", pal().muted));
         }
@@ -278,7 +300,7 @@ impl Parsec {
         )
     }
 
-    pub fn book(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn book(&mut self, width: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let coin = self.m.coin.clone();
         let szd = self.m.sz_decimals(&coin);
         let Some(market) = self.m.market().filter(|m| !m.bids.is_empty() || !m.asks.is_empty() || m.bid.is_some()) else {
@@ -306,9 +328,15 @@ impl Parsec {
         let max_cum = asks.last().map_or(0, |r| r.2).max(bids.last().map_or(0, |r| r.2)).max(1);
         let ask_edge = asks.last().map_or(reference / step * step + step, |r| r.0);
         let bid_edge = bids.last().map_or(reference / step * step, |r| r.0);
+        let columns = |sample: &str| text_width(window, &num::px(ask_edge, szd), 14.) + 2. * text_width(window, sample, 14.) + 24.;
+        let cents = columns("$00,000,000.00") <= width;
+        let money = |v: i64| {
+            let text = num::usd(v);
+            if cents { text } else { text.split('.').next().unwrap_or_default().to_string() }
+        };
         let level_row = |i: usize, (px_v, sz, cum): (i64, i64, i64), is_ask: bool, cx: &mut Context<Self>| {
             let fraction = cum as f32 / max_cum as f32;
-            let (size, total) = if usd { (num::usd(notional(px_v, sz)), num::usd(notional(px_v, cum))) } else { (num::qty(sz, szd), num::qty(cum, szd)) };
+            let (size, total) = if usd { (money(notional(px_v, sz)), money(notional(px_v, cum))) } else { (num::qty(sz, szd), num::qty(cum, szd)) };
             div()
                 .id(SharedString::from(format!("{}{i}", if is_ask { "a" } else { "b" })))
                 .relative()
@@ -326,8 +354,8 @@ impl Parsec {
                     d.child(div().absolute().right_0().top_0().bottom(px(1.)).w(relative(fraction)).bg(if is_ask { pal().ask_soft } else { pal().bid_soft }))
                 })
                 .child(div().flex_1().text_color(if sz <= 0 { pal().muted } else if is_ask { pal().ask } else { pal().bid }).child(num::px(px_v, szd)))
-                .child(div().w(relative(0.32)).flex().justify_end().child(if sz > 0 { size } else { String::new() }))
-                .child(div().flex_1().flex().justify_end().text_color(pal().muted).child(if sz > 0 { total } else { String::new() }))
+                .child(div().w(relative(0.36)).flex_none().whitespace_nowrap().flex().justify_end().child(if sz > 0 { size } else { String::new() }))
+                .child(div().w(relative(0.39)).flex_none().whitespace_nowrap().flex().justify_end().text_color(pal().muted).child(if sz > 0 { total } else { String::new() }))
         };
         let ask_rows: Vec<_> = (0..rows)
             .rev()
@@ -408,8 +436,8 @@ impl Parsec {
                     .border_b_1()
                     .border_color(pal().border)
                     .child(div().flex_1().child("Price"))
-                    .child(div().w(relative(0.32)).flex().justify_end().child(format!("Size ({unit})")))
-                    .child(div().flex_1().flex().justify_end().child(format!("Total ({unit})"))),
+                    .child(div().w(relative(0.36)).flex_none().whitespace_nowrap().flex().justify_end().child(format!("Size ({unit})")))
+                    .child(div().w(relative(0.39)).flex_none().whitespace_nowrap().flex().justify_end().child(format!("Total ({unit})"))),
             )
             .child(
                 div()
@@ -426,12 +454,12 @@ impl Parsec {
             .into_any_element()
     }
 
-    pub fn trades(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn trades(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let n = self.m.market().map_or(0, |m| m.trades.len());
         if n == 0 {
             return empty(if self.m.market().is_some() { "no trades yet" } else { "waiting for market data..." });
         }
-        let cols = [("Price", 110.), ("Size", 100.), ("Time", 80.)];
+        let cols = fit_columns(width, [("Price", 110., 80.), ("Size", 100., 80.), ("Time", 80., 60.)]);
         div()
             .size_full()
             .flex()
@@ -500,7 +528,7 @@ impl Parsec {
         self.note(format!("{}close {} {coin} at market", if sent { "Sent: " } else { "Not sent: " }, num::qty(sz, szd)), !sent);
     }
 
-    pub fn positions_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn positions_tab(&mut self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let positions: Vec<Position> = self.m.positions().cloned().collect();
         let (unrealized, margin, cost) = positions.iter().fold((0, 0, 0), |(u, m, c), p| (u + self.row_pnl(p).0, m + p.margin_used, c + cost_basis(p)));
         let realized = self.m.realized_total();
@@ -517,8 +545,10 @@ impl Parsec {
         );
         let summary = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(22.))
+            .gap_x(px(22.))
+            .gap_y(px(2.))
             .child(stat("Unrealized", num::usd(unrealized), signed(unrealized), slot_w))
             .child(div().id("realized").child(stat("Realized", num::usd_fine(settled), signed(settled), slot_w)).tooltip(tip(realized_tip)))
             .child(stat("of it funding", num::usd_fine(funding), signed(funding), slot_w))
@@ -530,33 +560,54 @@ impl Parsec {
                     cx.notify();
                 })))
             });
-        let cols: [(&'static str, f32, Option<&'static str>); 12] = [
-            ("Market", 170., None),
-            ("Size", 150., None),
-            ("Position Value", 120., None),
-            ("Entry Price", 95., None),
-            ("Mark Price", 95., None),
-            ("PnL (ROE %)", 180., Some("Unrealized, at the venue's mark price. ROE is that P&L over the Cost\ncolumn, as Hyperliquid computes it.")),
-            ("Realized PnL", 105., Some("Closed P&L net of fees since this position opened, from the fill\nhistory held here. Not lifetime.")),
-            ("Liq. Price", 115., Some("The venue's liquidation price, or this client's own estimate (marked\n'est') until the venue publishes one.")),
-            ("Margin", 105., Some("The venue's margin at the current mark, so it moves with the price. On an\nisolated position it also includes open P&L and any margin added.")),
-            ("Cost", 105., Some("Entry price x size / leverage: the margin Hyperliquid counts the\nposition as opened with, and the base of its ROE. Like Hyperliquid, it\nfollows the current leverage setting and leaves out margin added later.")),
-            ("Funding", 95., Some("Funding settled on this position since it opened, as P&L: positive is\nfunding received, negative is funding paid.")),
-            ("", 110., None),
-        ];
+        let cols = fit_columns(width - ACTIONS_W - COLUMN_GAP, [
+            ("Market", 170., 136.),
+            ("Size", 150., 110.),
+            ("Position Value", 120., 92.),
+            ("Entry Price", 95., 78.),
+            ("Mark Price", 95., 78.),
+            ("PnL (ROE %)", 180., 158.),
+            ("Realized PnL", 105., 84.),
+            ("Liq. Price", 115., 84.),
+            ("Margin", 105., 82.),
+            ("Cost", 105., 82.),
+            ("Funding", 95., 78.),
+        ]);
+        let help = |name: &str| match name {
+            "PnL (ROE %)" => Some("Unrealized, at the venue's mark price. ROE is that P&L over the Cost\ncolumn, as Hyperliquid computes it."),
+            "Realized PnL" => Some("Closed P&L net of fees since this position opened, from the fill\nhistory held here. Not lifetime."),
+            "Liq. Price" => Some("The venue's liquidation price, or this client's own estimate (marked\n'est') until the venue publishes one."),
+            "Margin" => Some("The venue's margin at the current mark, so it moves with the price. On an\nisolated position it also includes open P&L and any margin added."),
+            "Cost" => Some("Entry price x size / leverage: the margin Hyperliquid counts the\nposition as opened with, and the base of its ROE. Like Hyperliquid, it\nfollows the current leverage setting and leaves out margin added later."),
+            "Funding" => Some("Funding settled on this position since it opened, as P&L: positive is\nfunding received, negative is funding paid."),
+            _ => None,
+        };
         let note = self.panels.note.clone().filter(|(_, _, at)| now_ms() - at <= 6_000);
         let body = if positions.is_empty() {
             empty("No open positions.")
         } else {
-            let head = div().flex().h(px(22.)).gap_2().items_center().border_b_1().border_color(pal().border).children(cols.iter().enumerate().map(|(i, (name, width, help))| {
+            let head = div().flex().h(px(22.)).flex_none().gap(px(COLUMN_GAP)).items_center().border_b_1().border_color(pal().border).children(cols.iter().enumerate().map(|(i, (name, width))| {
                 let c = div().id(*name).w(px(*width)).flex_none().text_color(pal().muted).when(i == 0, |d| d.pl(px(SIDE_BAR + 6.))).child(*name);
-                match help {
-                    Some(text) => c.tooltip(tip(*text)).into_any_element(),
+                match help(name) {
+                    Some(text) => c.tooltip(tip(text)).into_any_element(),
                     None => c.into_any_element(),
                 }
             }));
-            let rows: Vec<AnyElement> = positions.iter().map(|p| self.position_row(p, &cols, cx)).collect();
-            div().id("positions").size_full().overflow_scroll().flex().flex_col().child(head).children(rows).into_any_element()
+            let rows: Vec<AnyElement> = positions.iter().map(|p| self.position_row(p, &cols)).collect();
+            let actions: Vec<AnyElement> = positions.iter().map(|p| self.position_actions(p, cx)).collect();
+            let x = &self.panels.table_x[0];
+            let columns = div()
+                .relative()
+                .min_w_0()
+                .w(px(columns_width(&cols)))
+                .child(
+                    div().id("positions-x").w_full().pb(px(6.)).overflow_x_scroll().restrict_scroll_to_axis().track_scroll(x).child(
+                        div().w(px(columns_width(&cols))).flex().flex_col().child(head).children(rows),
+                    ),
+                )
+                .child(scroll_bar(x, Axis::Horizontal));
+            let pinned = div().w(px(COLUMN_GAP + ACTIONS_W)).flex_none().flex().flex_col().child(div().h(px(22.)).border_b_1().border_color(pal().border)).children(actions);
+            scroll_y("positions", &self.panels.panel_y, div().flex().items_start().child(columns).child(pinned)).into_any_element()
         };
         div()
             .size_full()
@@ -569,7 +620,7 @@ impl Parsec {
             .into_any_element()
     }
 
-    fn position_row(&self, p: &Position, cols: &[(&'static str, f32, Option<&'static str>)], cx: &mut Context<Self>) -> AnyElement {
+    fn position_row(&self, p: &Position, cols: &[(&'static str, f32)]) -> AnyElement {
         let w = |i: usize| cols[i].1;
         let szd = self.m.sz_decimals(&p.coin);
         let (mark, live) = self.row_mark(p);
@@ -606,7 +657,6 @@ impl Parsec {
         } else {
             div().id("liq-cell").w(px(w(7))).flex_none().text_color(pal().muted).child("--").tooltip(tip("The venue has not published a liquidation price for this position,\nand there is not enough account state yet to estimate one.")).into_any_element()
         };
-        let (close_coin, tpsl_coin) = (coin.clone(), coin.clone());
         row(vec![
             market_cell(p, w(0)),
             cell(format!("{} {}", num::qty(p.szi, szd), p.coin), signed(p.szi), w(1)),
@@ -619,36 +669,44 @@ impl Parsec {
             cell(num::usd(p.margin_used), pal().text, w(8)),
             cell(num::usd(cost_basis(p)), pal().text, w(9)),
             cell(num::usd_fine(-p.cum_funding.since_open), signed(-p.cum_funding.since_open), w(10)),
-            div()
-                .w(px(w(11)))
-                .flex_none()
-                .flex()
-                .gap_1()
-                .child(small_button(SharedString::from(format!("close-{coin}")), "Close").on_click(cx.listener(move |this, _, _, cx| {
-                    this.panels.confirm_close = Some(close_coin.clone());
-                    cx.notify();
-                })))
-                .child(small_button(SharedString::from(format!("tpsl-{coin}")), "TP/SL").on_click(cx.listener(move |this, _, window, cx| {
-                    if this.panels.tpsl.as_deref() != Some(&tpsl_coin) {
-                        for leg in [&this.panels.tp, &this.panels.sl] {
-                            leg.px.update(cx, |i, cx| i.clear(cx));
-                            leg.sz.update(cx, |i, cx| i.clear(cx));
-                        }
-                        (this.panels.tp.pct, this.panels.tp.sz_coin, this.panels.sl.pct, this.panels.sl.sz_coin) = (false, false, false, false);
-                    }
-                    this.panels.tpsl = Some(tpsl_coin.clone());
-                    window.focus(&this.panels.tp.px.focus_handle(cx), cx);
-                    cx.notify();
-                })))
-                .into_any_element(),
         ])
         .id(SharedString::from(format!("pos-{coin}")))
         .into_any_element()
     }
 
-    pub fn open_orders(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn position_actions(&self, p: &Position, cx: &mut Context<Self>) -> AnyElement {
+        let coin = p.coin.clone();
+        let (close_coin, tpsl_coin) = (coin.clone(), coin.clone());
+        div()
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_1()
+            .border_b_1()
+            .border_color(pal().border.opacity(0.5))
+            .child(small_button(SharedString::from(format!("close-{coin}")), "Close").on_click(cx.listener(move |this, _, _, cx| {
+                this.panels.confirm_close = Some(close_coin.clone());
+                cx.notify();
+            })))
+            .child(small_button(SharedString::from(format!("tpsl-{coin}")), "TP/SL").on_click(cx.listener(move |this, _, window, cx| {
+                if this.panels.tpsl.as_deref() != Some(&tpsl_coin) {
+                    for leg in [&this.panels.tp, &this.panels.sl] {
+                        leg.px.update(cx, |i, cx| i.clear(cx));
+                        leg.sz.update(cx, |i, cx| i.clear(cx));
+                    }
+                    (this.panels.tp.pct, this.panels.tp.sz_coin, this.panels.sl.pct, this.panels.sl.sz_coin) = (false, false, false, false);
+                }
+                this.panels.tpsl = Some(tpsl_coin.clone());
+                window.focus(&this.panels.tp.px.focus_handle(cx), cx);
+                cx.notify();
+            })))
+            .into_any_element()
+    }
+
+    pub fn open_orders(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let n = self.m.open_orders.len();
-        let cols = [("Market", 90.), ("Order ID", 110.), ("Type", 140.), ("Direction", 95.), ("Price", 95.), ("Trigger Condition", 170.), ("Size", 95.), ("Orig Size", 95.), ("Reduce Only", 90.), ("", 70.)];
+        let cols = fit_columns(width, [("Market", 90., 70.), ("Order ID", 110., 102.), ("Type", 140., 130.), ("Direction", 95., 85.), ("Price", 95., 80.), ("Trigger Condition", 170., 135.), ("Size", 95., 80.), ("Orig Size", 95., 80.), ("Reduce Only", 90., 86.), ("", 70., 70.)]);
         let body = if n == 0 {
             empty("No resting orders.")
         } else {
@@ -656,8 +714,9 @@ impl Parsec {
                 .size_full()
                 .flex()
                 .flex_col()
-                .child(header(&cols))
-                .child(
+                .child(table(
+                    &self.panels.table_x[1],
+                    &cols,
                     uniform_list(
                         "open-orders",
                         n,
@@ -686,9 +745,8 @@ impl Parsec {
                                 })
                                 .collect()
                         }),
-                    )
-                    .flex_1(),
-                )
+                    ),
+                ))
                 .into_any_element()
         };
         div()
@@ -730,21 +788,21 @@ impl Parsec {
         if available <= 0 && has_positions {
             let cushion = marks.cross_account_value - marks.cross_maintenance;
             lines.push(if cushion > 0 {
-                txt(format!("No free collateral: open positions are using it all. {} above the maintenance requirement.", num::usd(cushion)), pal().muted).into_any_element()
+                txt(format!("No free collateral: open positions are using it all. {} above the maintenance requirement.", num::usd(cushion)), pal().muted).whitespace_normal().into_any_element()
             } else {
-                txt(format!("Equity is {} below the maintenance requirement: the position is at risk of liquidation.", num::usd(-cushion)), pal().ask).into_any_element()
+                txt(format!("Equity is {} below the maintenance requirement: the position is at risk of liquidation.", num::usd(-cushion)), pal().ask).whitespace_normal().into_any_element()
             });
         }
-        div().flex().flex_col().gap_0p5().children(lines).into_any_element()
+        scroll_y("balances", &self.panels.panel_y, div().flex().flex_col().gap_0p5().children(lines)).into_any_element()
     }
 
-    pub fn fills_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn fills_tab(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let n = self.m.fills.len();
         if n == 0 {
             return empty("No trades yet.");
         }
         let realized = self.m.realized_total();
-        let cols = [("Time", 170.), ("Market", 80.), ("Direction", 110.), ("Price", 95.), ("Size", 140.), ("Trade Value", 110.), ("Fee", 95.), ("Closed PnL", 110.)];
+        let cols = fit_columns(width, [("Time", 170., 150.), ("Market", 80., 70.), ("Direction", 110., 95.), ("Price", 95., 80.), ("Size", 140., 110.), ("Trade Value", 110., 92.), ("Fee", 95., 80.), ("Closed PnL", 110., 92.)]);
         div()
             .size_full()
             .flex()
@@ -753,13 +811,15 @@ impl Parsec {
             .child(
                 div()
                     .flex()
-                    .gap(px(22.))
+                    .flex_wrap()
+                    .gap_x(px(22.))
                     .child(stat("Realized", num::usd_fine(realized.pnl), signed(realized.pnl), 110.))
                     .child(stat("Fees", num::usd_fine(realized.fees), pal().text, 110.))
                     .child(txt(format!("{} fills", realized.fills), pal().muted)),
             )
-            .child(header(&cols))
-            .child(
+            .child(table(
+                &self.panels.table_x[3],
+                &cols,
                 uniform_list(
                     "fills",
                     n,
@@ -802,15 +862,14 @@ impl Parsec {
                             })
                             .collect()
                     }),
-                )
-                .flex_1(),
-            )
+                ),
+            ))
             .into_any_element()
     }
 
-    pub fn funding_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn funding_tab(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let net = self.m.funding_total();
-        let mut summary = div().flex().gap(px(22.));
+        let mut summary = div().flex().flex_wrap().gap_x(px(22.));
         if let Some(market) = self.m.market() {
             let rate = market.ctx.funding;
             let seconds = seconds_to_funding(now_ms());
@@ -820,7 +879,7 @@ impl Parsec {
         }
         summary = summary.child(stat("Net paid/received", num::usd_fine(net), signed(net), 110.));
         let n = self.m.funding.len();
-        let cols = [("Time", 170.), ("Market", 80.), ("Size", 140.), ("Side", 60.), ("Payment", 110.), ("Rate", 90.)];
+        let cols = fit_columns(width, [("Time", 170., 150.), ("Market", 80., 70.), ("Size", 140., 110.), ("Side", 60., 50.), ("Payment", 110., 90.), ("Rate", 90., 75.)]);
         let body = if n == 0 {
             empty("No funding payments in the last 30 days.")
         } else {
@@ -828,8 +887,9 @@ impl Parsec {
                 .size_full()
                 .flex()
                 .flex_col()
-                .child(header(&cols))
-                .child(
+                .child(table(
+                    &self.panels.table_x[4],
+                    &cols,
                     uniform_list(
                         "funding",
                         n,
@@ -850,26 +910,26 @@ impl Parsec {
                                 })
                                 .collect()
                         }),
-                    )
-                    .flex_1(),
-                )
+                    ),
+                ))
                 .into_any_element()
         };
         div().size_full().flex().flex_col().gap_1().child(summary).child(div().flex_1().min_h_0().child(body)).into_any_element()
     }
 
-    pub fn history_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn history_tab(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let n = self.m.history.len();
         if n == 0 {
             return empty("No finished orders yet.");
         }
-        let cols = [("Time", 170.), ("Type", 140.), ("Market", 80.), ("Direction", 95.), ("Size", 90.), ("Filled", 90.), ("Price", 95.), ("Reduce Only", 90.), ("Trigger Condition", 170.), ("Status", 115.), ("Order ID", 110.)];
+        let cols = fit_columns(width, [("Time", 170., 150.), ("Type", 140., 130.), ("Market", 80., 60.), ("Direction", 95., 85.), ("Size", 90., 80.), ("Filled", 90., 80.), ("Price", 95., 80.), ("Reduce Only", 90., 86.), ("Trigger Condition", 170., 135.), ("Status", 115., 110.), ("Order ID", 110., 102.)]);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(header(&cols))
-            .child(
+            .child(table(
+                &self.panels.table_x[5],
+                &cols,
                 uniform_list(
                     "history",
                     n,
@@ -911,9 +971,8 @@ impl Parsec {
                             })
                             .collect()
                     }),
-                )
-                .flex_1(),
-            )
+                ),
+            ))
             .into_any_element()
     }
 
@@ -990,11 +1049,12 @@ impl Parsec {
             .size_full()
             .flex()
             .gap(px(32.))
-            .child(div().flex().flex_col().flex_none().children(rows).children(budget))
+            .child(div().flex_none().w(px(widths.iter().sum::<f32>() + 8.)).h_full().child(scroll_y("status", &self.panels.panel_y, div().flex().flex_col().children(rows).children(budget))))
             .child(
                 div()
                     .id("notices")
                     .flex_1()
+                    .min_w_0()
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
