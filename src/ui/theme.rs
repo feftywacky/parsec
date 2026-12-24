@@ -247,6 +247,12 @@ pub fn text_width(window: &Window, text: &str, size: f32) -> f32 {
     f32::from(window.text_system().shape_line(text.to_string().into(), px(size), &[run], None).width)
 }
 
+pub fn wrapped_height(window: &Window, text: &str, width: f32) -> f32 {
+    let run = TextRun { len: text.len(), font: ui_font(), color: pal().text.into(), background_color: None, underline: None, strikethrough: None };
+    let lines = window.text_system().shape_text(text.to_string().into(), px(TEXT), &[run], Some(px(width)), None).unwrap_or_default();
+    lines.iter().map(|line| f32::from(line.size(px(LINE)).height)).sum::<f32>().max(LINE)
+}
+
 pub fn text_nudge(window: &Window, size: f32) -> f32 {
     let system = window.text_system();
     let (font, size) = (system.resolve_font(&ui_font()), px(size));

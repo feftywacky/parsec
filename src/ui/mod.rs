@@ -464,7 +464,7 @@ impl Render for Parsec {
         let strip = self.instrument_strip(window, cx);
         let chart = self.chart_panel(w - ticket_w - book_w, cx);
         let side = self.side_panel(book_w - PANEL_INSET, window, cx);
-        let ticket = self.ticket_panel(window, cx);
+        let ticket = self.ticket_panel(ticket_w - 2., window, cx);
         let bottom = self.bottom_panel(window, cx);
         let modal = self.modal(window, cx);
         div()

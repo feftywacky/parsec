@@ -132,6 +132,7 @@ struct Submission {
 }
 
 const HINT: f32 = 22.;
+const PAD: f32 = 14.;
 
 pub struct Ticket {
     px: Entity<TextInput>,
@@ -409,7 +410,7 @@ impl Parsec {
         cx.notify();
     }
 
-    pub fn ticket_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn ticket_panel(&mut self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let coin = self.m.coin.clone();
         let Some(info) = self.m.asset(&coin).map(|(asset, a)| (asset, a.sz_decimals, a.max_leverage, a.isolated_only())) else {
             return div().p_3().child(txt("No instrument selected.", pal().muted)).into_any_element();
@@ -801,11 +802,12 @@ impl Parsec {
         }
 
         let submit_coin = coin.clone();
-        let status = match (&note, blocked.is_empty()) {
-            (Some((text, error, _)), _) => txt(text.clone(), if *error { pal().ask } else { pal().bid }),
-            (None, false) => txt(blocked, blocked_color),
-            (None, true) => div(),
+        let (status, status_color) = match note {
+            Some((text, error, _)) => (text, if error { pal().ask } else { pal().bid }),
+            None => (blocked, blocked_color),
         };
+        let status_height = wrapped_height(window, &status, width - 2. * PAD);
+        let status = unfold("ticket-status", status_height, 12., !status.is_empty(), txt(status, status_color).whitespace_normal());
         let pct_bounds = self.pct_bounds.clone();
         let t = &self.ticket;
         let cross = t.cross;
@@ -852,7 +854,7 @@ impl Parsec {
             button("submit-connect", label, true).tone(Tone::Primary).lead(icons::WALLET).on_click(cx.listener(|this, _, window, cx| this.sign_in(window, cx)))
         };
         let body = div()
-            .px(px(14.))
+            .px(px(PAD))
             .py(px(12.))
             .flex()
             .flex_col()
@@ -918,7 +920,7 @@ impl Parsec {
             )
             .child(legs)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(submit.height(42.).text(14.)))
-            .when(signed_in, |d| d.child(div().h(px(36.)).flex_none().overflow_hidden().child(status.whitespace_normal())))
+            .when(signed_in, |d| d.child(status))
             .child(div().flex().flex_col().children(summary))
             .children(account_rows)
             .children(warnings);
