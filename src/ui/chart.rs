@@ -26,6 +26,9 @@ const BOTTOM_MARGIN: f64 = 0.08;
 const VOLUME_FRAC: f32 = 0.20;
 const LABEL: f32 = 12.5;
 const LINE_H: f32 = LABEL * 1.3;
+const LEVEL_LABEL: f32 = 11.;
+const LEVEL_ROW: f32 = 14.;
+const LEVEL_REACH: f32 = 5.;
 const INTERVAL_LABELS: [&str; 12] = ["1s", "5s", "10s", "30s", "1m", "5m", "15m", "30m", "1h", "4h", "1D", "1W"];
 const QUICK: [usize; 7] = [4, 5, 6, 8, 9, 10, 11];
 const QUICK_W: f32 = 38.;
@@ -684,8 +687,12 @@ fn polyline(window: &mut Window, points: &[(f32, f32)], width: f32, color: Hsla)
 }
 
 fn shape(window: &mut Window, text: &str, color: Hsla) -> ShapedLine {
+    shape_sized(window, text, LABEL, color)
+}
+
+fn shape_sized(window: &mut Window, text: &str, size: f32, color: Hsla) -> ShapedLine {
     let run = TextRun { len: text.len(), font: ui_font(), color, background_color: None, underline: None, strikethrough: None };
-    window.text_system().shape_line(text.to_string().into(), px(LABEL), &[run], None)
+    window.text_system().shape_line(text.to_string().into(), px(size), &[run], None)
 }
 
 fn width_of(window: &mut Window, text: &str) -> f32 {
@@ -727,12 +734,88 @@ fn free(taken: &[(f32, f32)], y: f32, half: f32) -> bool {
     taken.iter().all(|(ty, th)| (ty - y).abs() >= th + half + 1.)
 }
 
+fn level_row(window: &mut Window, cx: &mut App, text: &str, right: f32, y: f32, color: Hsla) {
+    let line = shape_sized(window, text, LEVEL_LABEL, color);
+    let left = (right - f32::from(line.width)).round();
+    let top = (y - LEVEL_ROW * 0.5).round();
+    rect(window, left - 4., top, right + 4., top + LEVEL_ROW, pal().bg.into());
+    let _ = line.paint(point(px(left), px(top)), px(LEVEL_ROW), TextAlign::Left, None, window, cx);
+}
+
+fn spread(ys: &[f32], gap: f32, top: f32, bottom: f32) -> Vec<f32> {
+    let mut blocks: Vec<(f32, usize)> = Vec::new();
+    for (i, y) in ys.iter().enumerate() {
+        blocks.push((y - i as f32 * gap, 1));
+        while let [.., (a, na), (b, nb)] = blocks[..] {
+            if a <= b {
+                break;
+            }
+            blocks.truncate(blocks.len() - 2);
+            blocks.push(((a * na as f32 + b * nb as f32) / (na + nb) as f32, na + nb));
+        }
+    }
+    let last = (bottom - ys.len().saturating_sub(1) as f32 * gap).max(top);
+    let starts = blocks.iter().flat_map(|(start, count)| std::iter::repeat_n(start.clamp(top, last), *count));
+    starts.enumerate().map(|(i, start)| start + i as f32 * gap).collect()
+}
+
+fn stack_levels(levels: &[(&str, f32)], gap: f32, top: f32, bottom: f32) -> Vec<(Range<usize>, f32)> {
+    let mut groups: Vec<Range<usize>> = (0..levels.len()).map(|i| i..i + 1).collect();
+    loop {
+        let ys: Vec<f32> = groups.iter().map(|g| levels[g.clone()].iter().map(|l| l.1).sum::<f32>() / g.len() as f32).collect();
+        let placed = spread(&ys, gap, top, bottom);
+        let fits = groups.len().saturating_sub(1) as f32 * gap <= bottom - top;
+        let crowded = ys.iter().zip(&placed).any(|(y, at)| (y - at).abs() > gap * 1.25);
+        let same = |k: usize| levels[groups[k].start..groups[k + 1].end].iter().all(|l| l.0 == levels[groups[k].start].0);
+        let closest = |wanted: &dyn Fn(usize) -> bool| {
+            (0..groups.len().saturating_sub(1)).filter(|k| wanted(*k)).min_by(|a, b| (ys[a + 1] - ys[*a]).total_cmp(&(ys[b + 1] - ys[*b])))
+        };
+        let near = |k: usize| same(k) && ys[k + 1] - ys[k] < gap;
+        let merge = if !fits {
+            closest(&same).or_else(|| closest(&|_| true))
+        } else if crowded {
+            closest(&near)
+        } else {
+            closest(&|k| near(k) && (groups[k].len() > 1 || groups[k + 1].len() > 1))
+        };
+        let Some(k) = merge else {
+            return groups.into_iter().zip(placed).collect();
+        };
+        groups[k].end = groups[k + 1].end;
+        groups.remove(k + 1);
+    }
+}
+
+fn axis_rows(ys: &[f32], taken: &[(f32, f32)], half: f32, top: f32, bottom: f32) -> Vec<Option<f32>> {
+    let mut blocks = taken.to_vec();
+    blocks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut spans = Vec::new();
+    let mut from = top;
+    for (y, block) in blocks {
+        spans.push((from, y - block - half - 1.));
+        from = from.max(y + block + half + 1.);
+    }
+    spans.push((from, bottom));
+    spans.retain(|(a, b)| a <= b);
+    let away = |y: f32, (a, b): (f32, f32)| (y - y.clamp(a, b)).abs();
+    let homes: Vec<Option<usize>> = ys.iter().map(|y| (0..spans.len()).min_by(|a, b| away(*y, spans[*a]).total_cmp(&away(*y, spans[*b]))).filter(|k| away(*y, spans[*k]) <= half)).collect();
+    let mut rows = vec![None; ys.len()];
+    for (k, (a, b)) in spans.into_iter().enumerate() {
+        let members: Vec<usize> = (0..ys.len()).filter(|i| homes[*i] == Some(k)).collect();
+        let wanted: Vec<f32> = members.iter().map(|i| ys[*i]).collect();
+        for (i, y) in members.into_iter().zip(spread(&wanted, half * 2., a, b)) {
+            rows[i] = (y <= b + 0.01 && (y - ys[i]).abs() <= half * 1.25).then_some(y);
+        }
+    }
+    rows
+}
+
 pub struct ChartLevel {
     price: i64,
-    label: String,
+    name: &'static str,
+    size: String,
     color: Rgba,
-    thickness: f32,
-    rank: u8,
+    alpha: f32,
 }
 
 struct Frame {
@@ -901,30 +984,41 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
     if let Some(p) = hover {
         taken.push((f32::from(p.y), tag_half));
     }
-    let mut levels: Vec<&ChartLevel> = f.levels.iter().filter(|l| l.price > 0).collect();
-    levels.sort_by(|a, b| b.rank.cmp(&a.rank));
-    for level in levels {
-        let y = y_of(to_f(level.price));
-        let arrow = if y < y0 { -1 } else if y > y1 { 1 } else { 0 };
-        if arrow == 0 {
-            let label_w = width_of(window, &level.label);
-            let chip_right = x1 - 4.;
-            let chip_left = chip_right - label_w - 10.;
-            window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
-                dashed_h(window, x0, chip_left - 4., y, hsla(level.color, 0.7), level.thickness, 6., 6.);
-                if !level.label.is_empty() {
-                    round_rect(window, chip_left, (y - tag_half).round(), chip_right, (y + tag_half).round(), 2., level.color.into());
-                    draw(window, cx, &level.label, chip_left + 5., (y - LINE_H * 0.5).round(), contrast(level.color));
-                }
-            });
+    let mut levels: Vec<(&ChartLevel, f32)> = f.levels.iter().filter(|l| l.price > 0).map(|l| (l, y_of(to_f(l.price)))).filter(|(_, y)| *y >= y0 && *y <= y1).collect();
+    levels.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let named: Vec<(&str, f32)> = levels.iter().map(|(l, y)| (l.name, *y)).collect();
+    let row_half = LEVEL_ROW * 0.5;
+    let groups = stack_levels(&named, LEVEL_ROW, y0 + row_half + 1., y1 - row_half - 1.);
+    let level_right = x1 - 8.;
+    let texts: Vec<String> = groups
+        .iter()
+        .map(|(g, _)| {
+            let name = levels[g.start].0.name;
+            match g.len() {
+                1 => name.to_string(),
+                count if levels[g.clone()].iter().all(|(l, _)| l.name == name) => format!("{name} \u{d7}{count}"),
+                count => format!("{name} +{}", count - 1),
+            }
+        })
+        .collect();
+    let hot = hover.and_then(|p| {
+        let (mx, my) = (f32::from(p.x), f32::from(p.y));
+        let on_label = groups.iter().zip(&texts).position(|((_, y), text)| {
+            (my - y).abs() <= row_half && mx >= level_right - f32::from(shape_sized(window, text, LEVEL_LABEL, grid).width) - 4.
+        });
+        on_label.or_else(|| {
+            let (i, (_, y)) = levels.iter().enumerate().min_by(|(_, a), (_, b)| (a.1 - my).abs().total_cmp(&(b.1 - my).abs()))?;
+            ((y - my).abs() <= LEVEL_REACH).then(|| groups.iter().position(|(g, _)| g.contains(&i)))?
+        })
+    });
+    window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
+        for (k, (g, _)) in groups.iter().enumerate() {
+            for (level, y) in &levels[g.clone()] {
+                let alpha = if hot == Some(k) { 1. } else { level.alpha };
+                dashed_h(window, x0, x1, *y, hsla(level.color, alpha), 1., 4., 5.);
+            }
         }
-        let tag_y = y.clamp(y0 + tag_half + 1., y1 - tag_half - 1.);
-        if !free(&taken, tag_y, tag_half) {
-            continue;
-        }
-        taken.push((tag_y, tag_half));
-        gutter_tag(window, cx, x1, x1 + gutter, tag_y, &num::px(level.price, f.szd), level.color.into(), contrast(level.color), arrow);
-    }
+    });
 
     rect(window, x1.floor(), y0, x1.floor() + 1., y1 + strip, grid);
     rect(window, x0, y1.floor(), x1 + gutter, y1.floor() + 1., grid);
@@ -983,6 +1077,38 @@ fn paint(f: Frame, l: Layout, s: &mut State, window: &mut Window, cx: &mut App) 
             round_rect(window, bx, y1 + 1., bx + w + 12., y1 + strip, 2., pal().chip.into());
             draw(window, cx, &stamp, bx + 6., y1 + 4., pal().text.into());
         }
+    }
+
+    let detail = |l: &ChartLevel| {
+        let size = if l.size.is_empty() { String::new() } else { format!(" {}", l.size) };
+        format!("{}{size} @ {}", l.name, num::px(l.price, f.szd))
+    };
+    let opened = hot.map(|k| {
+        let (g, y) = &groups[k];
+        let tail = (g.len() - 1) as f32 * LEVEL_ROW;
+        let first = (y - tail * 0.5).min(y1 - row_half - 1. - tail).max(y0 + row_half + 1.);
+        (&levels[g.clone()], first, first + tail)
+    });
+    let label_ys: Vec<f32> = groups.iter().map(|(_, y)| *y).collect();
+    let axis = axis_rows(&label_ys, &taken, row_half, y0 + row_half + 1., y1 - row_half - 1.);
+    for (k, (g, y)) in groups.iter().enumerate() {
+        let level = levels[g.start].0;
+        let covered = opened.as_ref().is_some_and(|(_, first, last)| *y > first - LEVEL_ROW + 0.5 && *y < last + LEVEL_ROW - 0.5);
+        if !covered {
+            window.with_content_mask(Some(ContentMask { bounds: plot }), |window| level_row(window, cx, &texts[k], level_right, *y, level.color.into()));
+        }
+        if let Some(at) = axis[k].filter(|_| g.len() == 1) {
+            taken.push((at, row_half - 1.));
+            let line = shape_sized(window, &num::px(level.price, f.szd), LEVEL_LABEL, level.color.into());
+            let _ = line.paint(point(px(x1 + 8.), px((at - row_half).round())), px(LEVEL_ROW), TextAlign::Left, None, window, cx);
+        }
+    }
+    if let Some((rows, first, _)) = opened {
+        window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
+            for (i, (level, _)) in rows.iter().enumerate() {
+                level_row(window, cx, &detail(level), level_right, first + i as f32 * LEVEL_ROW, level.color.into());
+            }
+        });
     }
 
     let m = s.measure;
@@ -1150,9 +1276,9 @@ impl Parsec {
     fn chart_levels(&self, coin: &str, szd: u8) -> Vec<ChartLevel> {
         let mut levels = Vec::new();
         if let Some(p) = self.m.position(coin) {
-            levels.push(ChartLevel { price: p.entry_px, label: format!("{} {}", if p.szi < 0 { "SHORT" } else { "LONG" }, num::qty(p.szi.abs(), szd)), color: pal().text, thickness: 1., rank: 2 });
+            levels.push(ChartLevel { price: p.entry_px, name: if p.szi < 0 { "SHORT" } else { "LONG" }, size: num::qty(p.szi.abs(), szd), color: pal().text, alpha: 0.4 });
             let (liq, estimate) = self.m.liquidation(p);
-            levels.push(ChartLevel { price: liq, label: (if estimate { "LIQ EST" } else { "LIQ" }).into(), color: pal().ask, thickness: 2., rank: 3 });
+            levels.push(ChartLevel { price: liq, name: if estimate { "LIQ EST" } else { "LIQ" }, size: String::new(), color: pal().ask, alpha: 0.7 });
         }
         for o in self.m.open_orders.iter().filter(|o| o.coin == coin) {
             let (name, color) = match (o.is_trigger, o.is_tp(), o.is_buy()) {
@@ -1161,8 +1287,8 @@ impl Parsec {
                 (false, _, true) => ("BUY", pal().bid),
                 (false, _, false) => ("SELL", pal().ask),
             };
-            let label = if o.sz > 0 { format!("{name} {}", num::qty(o.sz, szd)) } else { name.to_string() };
-            levels.push(ChartLevel { price: if o.is_trigger { o.trigger_px } else { o.limit_px }, label, color, thickness: 1., rank: 4 });
+            let size = if o.sz > 0 { num::qty(o.sz, szd) } else { String::new() };
+            levels.push(ChartLevel { price: if o.is_trigger { o.trigger_px } else { o.limit_px }, name, size, color, alpha: 0.4 });
         }
         levels.truncate(24);
         levels
@@ -1422,5 +1548,59 @@ impl Parsec {
                 .size_full(),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LEVEL_ROW, axis_rows, stack_levels};
+    use std::ops::Range;
+
+    fn assert_spaced(placed: &[(Range<usize>, f32)], top: f32, bottom: f32) {
+        assert!(placed.windows(2).all(|w| w[1].1 - w[0].1 >= LEVEL_ROW - 0.01), "{placed:?}");
+        assert!(placed.iter().all(|(_, y)| *y >= top - 0.01 && *y <= bottom + 0.01), "{placed:?}");
+    }
+
+    #[test]
+    fn separate_levels_keep_their_true_height() {
+        let placed = stack_levels(&[("TP", 50.), ("LONG", 120.), ("SL", 200.)], LEVEL_ROW, 8., 300.);
+        assert_eq!(placed, vec![(0..1, 50.), (1..2, 120.), (2..3, 200.)]);
+        assert!(stack_levels(&[], LEVEL_ROW, 8., 300.).is_empty());
+    }
+
+    #[test]
+    fn close_levels_are_nudged_apart_evenly() {
+        let placed = stack_levels(&[("LONG", 100.), ("SL", 104.)], LEVEL_ROW, 8., 300.);
+        assert_eq!(placed, vec![(0..1, 95.), (1..2, 109.)]);
+        let edge = stack_levels(&[("LONG", 298.), ("SL", 299.)], LEVEL_ROW, 8., 300.);
+        assert_eq!(edge, vec![(0..1, 286.), (1..2, 300.)]);
+    }
+
+    #[test]
+    fn a_crowd_of_one_kind_merges_and_leaves_the_rest_alone() {
+        let mut levels = vec![("TP", 40.)];
+        levels.extend((0..6).map(|i| ("BUY", 150. + i as f32)));
+        levels.push(("LIQ", 260.));
+        let placed = stack_levels(&levels, LEVEL_ROW, 8., 300.);
+        assert_spaced(&placed, 8., 300.);
+        assert_eq!(placed.len(), 3);
+        assert_eq!(placed.first(), Some(&(0..1, 40.)));
+        assert_eq!(placed.last(), Some(&(7..8, 260.)));
+    }
+
+    #[test]
+    fn axis_prices_slide_clear_of_the_live_tag_or_hide() {
+        let rows = axis_rows(&[50., 124., 138.], &[(100., 18.)], 7., 8., 300.);
+        assert_eq!(rows, vec![Some(50.), Some(126.), Some(140.)]);
+        assert_eq!(axis_rows(&[100.], &[(100., 18.)], 7., 8., 300.), vec![None]);
+    }
+
+    #[test]
+    fn labels_always_fit_a_short_chart() {
+        let names = ["SELL", "TP", "LONG", "SL"];
+        let levels: Vec<(&str, f32)> = (0..24).map(|i| (names[i % 4], 8. + i as f32 * 2.)).collect();
+        let placed = stack_levels(&levels, LEVEL_ROW, 8., 56.);
+        assert_spaced(&placed, 8., 56.);
+        assert_eq!(placed.iter().map(|(g, _)| g.len()).sum::<usize>(), 24);
     }
 }
