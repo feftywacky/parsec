@@ -753,12 +753,6 @@ impl Parsec {
                 .child(kv("Account value", num::usd(marks.account_value), pal().text))
                 .child(
                     div()
-                        .id("cash")
-                        .child(kv("Cash", num::usd(m.cash_collateral()), pal().text))
-                        .tooltip(tip("Available margin with open P&L stripped out: what would still be\nfree to trade if every open position were marked back to its entry.\n\"Available\" is what the venue will let an order through on;\nthis one is the money that is really in the account.")),
-                )
-                .child(
-                    div()
                         .id("account-leverage")
                         .child(kv("Account leverage", format!("{}x", num::fixed(leverage, 2, false)), pal().text))
                         .tooltip(tip("The value of every open position over the account value.")),

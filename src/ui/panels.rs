@@ -695,7 +695,7 @@ impl Parsec {
         lines.push(line("Available margin", available, Some("What Hyperliquid lets you put behind a new position right now. Unrealized\nprofit on open positions counts here, so this moves with the price.")));
         let has_positions = self.m.positions().next().is_some();
         if has_positions {
-            lines.push(line("USDC available (cash)", self.m.cash_collateral(), Some("Available margin without open profit and loss: idle USDC, plus equity\nvalued at entry, minus margin already posted. Sizing off this never sizes\noff a paper gain.")));
+            lines.push(line("Available without open P&L", self.m.cash_collateral(), Some("A cautious estimate, not a balance: account value without open profit and\nloss, minus the margin each position needs at its entry price. Never more\nthan Available margin. Funding paid on isolated positions, or margin taken\nout of them, lowers it even though that USDC is still free to use.")));
         }
         lines.push(line("Cross maintenance margin", marks.cross_maintenance, None));
         if available <= 0 && has_positions {
