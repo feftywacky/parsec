@@ -5,8 +5,8 @@ use super::theme::*;
 use super::widgets::*;
 use super::{Drag, Parsec};
 use crate::model::{
-    self, Model, blended_entry, estimated_liquidation, fee_estimate, initial_margin, leaving_room_for_fee, maintenance_margin,
-    maintenance_rate, qty_from_notional, stop_beyond_liquidation, sweep,
+    self, Model, blended_entry, cross_liquidation, fee_estimate, initial_margin, isolated_liquidation, leaving_room_for_fee,
+    maintenance_rate, order_margin, qty_from_notional, stop_beyond_liquidation, sweep,
 };
 use crate::num::{self, SCALE, SLIPPAGE_BPS, notional};
 use crate::venue::now_ms;
@@ -577,44 +577,26 @@ impl Parsec {
         let only_reduces = existing != 0 && (existing > 0) != is_buy && final_sz <= existing.abs();
         let mut margin_required = 0;
         if !t.reduce_only && final_sz > 0 {
-            margin_required = if !(t.market || limit_crosses) {
-                if only_reduces { 0 } else { initial_margin(notional(final_px, final_sz), t.leverage) }
+            margin_required = if t.market || limit_crosses {
+                order_margin(position.as_ref(), signed_order, mark_px, t.leverage, t.cross)
+            } else if only_reduces {
+                0
             } else {
-                let resulting_margin = initial_margin(notional(mark_px, resulting.abs()), t.leverage);
-                let released = position.as_ref().filter(|p| existing != 0 && p.leverage.is_cross() == t.cross).map_or(0, |p| p.margin_used);
-                (resulting_margin - released).max(0)
+                initial_margin(notional(final_px, final_sz), t.leverage)
             };
         }
         let rate = maintenance_rate(max_lev);
         let mut liq_px = if resulting != 0 { position.as_ref().map_or(0, |p| p.liquidation_px.max(0)) } else { 0 };
         let mut liq_estimate = false;
         if let (Some(a), true) = (&m.account, have_price && resulting != 0 && rate > 0) {
-            let resulting_value = notional(preview_entry, resulting.abs());
-            let margin_available = if t.cross {
-                let current = position.as_ref().filter(|p| p.leverage.is_cross()).map_or(0, |p| maintenance_margin(p.position_value, rate));
-                let other = (a.cross_maintenance_margin_used - current).max(0);
-                a.cross_margin_summary.account_value - other - maintenance_margin(resulting_value, rate)
+            let estimate = if t.cross {
+                cross_liquidation(position.as_ref(), m.cross_equity(a), a.cross_maintenance_margin_used, preview_entry, resulting, rate)
             } else {
-                let isolated = match &position {
-                    Some(p) if !p.leverage.is_cross() => {
-                        if existing != 0 && (existing > 0) == (signed_order > 0) {
-                            p.margin_used + margin_required
-                        } else if resulting != 0 && (existing > 0) == (resulting > 0) {
-                            initial_margin(notional(p.entry_px, resulting.abs()), t.leverage)
-                        } else {
-                            initial_margin(resulting_value, t.leverage)
-                        }
-                    }
-                    _ => initial_margin(resulting_value, t.leverage),
-                };
-                isolated - maintenance_margin(resulting_value, rate)
+                isolated_liquidation(position.as_ref(), margin_required, preview_entry, resulting, t.leverage, rate)
             };
-            if margin_available >= 0 {
-                let estimate = estimated_liquidation(preview_entry, resulting, margin_available, rate);
-                if estimate > 0 {
-                    liq_px = estimate;
-                    liq_estimate = true;
-                }
+            if estimate > 0 {
+                liq_px = estimate;
+                liq_estimate = true;
             }
         }
 

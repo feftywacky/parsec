@@ -582,3 +582,62 @@ fn spot_usdc_backs_perps_only_on_accounts_with_one_shared_balance() {
         assert_eq!(m.free_collateral(), cash * SCALE, "another coin's figures are not used");
     }
 }
+
+fn held(kind: &str, leverage: u32, size: &str, entry: &str, value: &str, margin: &str, pnl: &str) -> wire::Position {
+    serde_json::from_value(json!({
+        "coin": "TAO", "cumFunding": {"sinceOpen": "0"}, "entryPx": entry, "leverage": {"type": kind, "value": leverage},
+        "marginUsed": margin, "positionValue": value, "returnOnEquity": "0", "szi": size, "unrealizedPnl": pnl
+    }))
+    .unwrap()
+}
+
+#[test]
+fn an_order_that_adds_to_a_position_pays_its_own_margin_in_full() {
+    use crate::model::order_margin;
+    let usd = |v: i64| v * SCALE;
+    let winning = held("isolated", 5, "10", "100", "1200", "400", "200");
+    let losing = held("isolated", 5, "10", "100", "900", "100", "-100");
+    let short = held("isolated", 5, "-10", "100", "800", "400", "200");
+    let cross = held("cross", 5, "10", "100", "1200", "240", "200");
+    assert_eq!(order_margin(None, usd(10), usd(120), 5, false), usd(240));
+    assert_eq!(order_margin(Some(&winning), usd(10), usd(120), 5, false), usd(240));
+    assert_eq!(order_margin(Some(&losing), usd(10), usd(90), 5, false), usd(180));
+    assert_eq!(order_margin(Some(&short), usd(-10), usd(80), 5, false), usd(160));
+    assert_eq!(order_margin(Some(&cross), usd(10), usd(120), 5, true), usd(240));
+    assert_eq!(order_margin(Some(&losing), usd(-4), usd(90), 5, false), 0, "a smaller position needs nothing new");
+    assert_eq!(order_margin(Some(&winning), usd(-10), usd(120), 5, false), 0);
+    assert_eq!(order_margin(Some(&winning), usd(-40), usd(120), 5, false), usd(320), "a flip is paid from the margin it frees");
+}
+
+#[test]
+fn estimated_liquidation_leaves_exactly_the_maintenance_margin() {
+    use crate::model::{blended_entry, cross_liquidation, isolated_liquidation, maintenance_margin, order_margin};
+    let usd = |v: i64| v * SCALE;
+    let rate = SCALE / 10;
+    let close = |a: i64, b: i64| assert!((a - b).abs() < 100, "{a} is not {b}");
+    for (size, mark, margin, pnl) in [(10, 120, "400", 200), (10, 90, "100", -100), (-10, 80, "400", 200), (-10, 110, "100", -100)] {
+        let p = held("isolated", 5, &size.to_string(), "100", &(10 * mark).to_string(), margin, &pnl.to_string());
+        for order in [0, size] {
+            let entry = blended_entry(p.entry_px, p.szi, usd(mark), usd(order));
+            let resulting = p.szi + usd(order);
+            let added = if order == 0 { 0 } else { order_margin(Some(&p), usd(order), usd(mark), 5, false) };
+            let liq = isolated_liquidation(Some(&p), added, entry, resulting, 5, rate);
+            let equity_there = p.margin_used + added + num::mul_div(resulting, liq - usd(mark), SCALE);
+            close(equity_there, maintenance_margin(num::notional(liq, resulting.abs()), rate));
+
+            let p = held("cross", 5, &size.to_string(), "100", &(10 * mark).to_string(), margin, &pnl.to_string());
+            let (account, others) = (usd(700), usd(30));
+            let liq = cross_liquidation(Some(&p), account, others + maintenance_margin(p.position_value, rate), entry, resulting, rate);
+            let equity_there = account + num::mul_div(resulting, liq - usd(mark), SCALE);
+            close(equity_there, others + maintenance_margin(num::notional(liq, resulting.abs()), rate));
+        }
+    }
+}
+
+#[test]
+fn idle_usdc_backs_cross_positions_only_on_accounts_with_one_shared_balance() {
+    for (pooled, equity) in [(false, 10), (true, 100)] {
+        let m = account_model(if pooled { "equity-shared" } else { "equity-separate" }, pooled, "10", "0", "10", ["100", "0"]);
+        assert_eq!(m.cross_equity(m.account.as_ref().unwrap()), equity * SCALE);
+    }
+}

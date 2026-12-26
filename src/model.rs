@@ -308,6 +308,41 @@ pub fn estimated_liquidation(entry: i64, signed_size: i64, margin_available: i64
     if result <= 0 || result > i64::MAX as i128 { 0 } else { result as i64 }
 }
 
+fn kept(p: &Position, resulting: i64) -> i64 {
+    if (p.szi > 0) == (resulting > 0) { p.szi.abs().min(resulting.abs()) } else { 0 }
+}
+
+pub fn order_margin(position: Option<&Position>, signed_order: i64, mark: i64, leverage: u32, cross: bool) -> i64 {
+    let existing = position.map_or(0, |p| p.szi);
+    let opposes = existing != 0 && (existing > 0) != (signed_order > 0);
+    if !opposes {
+        return initial_margin(notional(mark, signed_order.abs()), leverage);
+    }
+    if signed_order.abs() <= existing.abs() {
+        return 0;
+    }
+    let released = position.filter(|p| p.leverage.is_cross() == cross).map_or(0, |p| p.margin_used);
+    (initial_margin(notional(mark, (existing + signed_order).abs()), leverage) - released).max(0)
+}
+
+pub fn cross_liquidation(position: Option<&Position>, account_value: i64, maintenance_used: i64, entry: i64, resulting: i64, rate: i64) -> i64 {
+    let (mut equity, mut others) = (account_value, maintenance_used);
+    if let Some(p) = position.filter(|p| p.leverage.is_cross() && p.szi != 0) {
+        equity -= mul_div(p.unrealized_pnl, kept(p, resulting), p.szi.abs());
+        others = (others - maintenance_margin(p.position_value, rate)).max(0);
+    }
+    estimated_liquidation(entry, resulting, equity - others - maintenance_margin(notional(entry, resulting.abs()), rate), rate)
+}
+
+pub fn isolated_liquidation(position: Option<&Position>, order_margin: i64, entry: i64, resulting: i64, leverage: u32, rate: i64) -> i64 {
+    let value = notional(entry, resulting.abs());
+    let posted = match position.filter(|p| !p.leverage.is_cross() && kept(p, resulting) > 0) {
+        Some(p) => mul_div(p.margin_used - p.unrealized_pnl, kept(p, resulting), p.szi.abs()) + order_margin,
+        None => initial_margin(value, leverage),
+    };
+    estimated_liquidation(entry, resulting, posted - maintenance_margin(value, rate), rate)
+}
+
 pub fn blended_entry(old_entry: i64, old_size: i64, new_entry: i64, new_size: i64) -> i64 {
     let (a, b) = ((old_size as i128).abs(), (new_size as i128).abs());
     if a + b <= 0 {
@@ -1049,15 +1084,11 @@ impl Model {
         if p.szi == 0 || p.entry_px <= 0 || rate <= 0 {
             return (0, false);
         }
-        let available = if p.leverage.is_cross() {
-            account.margin_summary.account_value - account.cross_maintenance_margin_used
+        let estimate = if p.leverage.is_cross() {
+            cross_liquidation(Some(p), self.cross_equity(account), account.cross_maintenance_margin_used, p.entry_px, p.szi, rate)
         } else {
-            p.margin_used - maintenance_margin(p.position_value, rate)
+            isolated_liquidation(Some(p), 0, p.entry_px, p.szi, p.leverage.value, rate)
         };
-        if available < 0 {
-            return (0, false);
-        }
-        let estimate = estimated_liquidation(p.entry_px, p.szi, available, rate);
         (estimate, estimate > 0)
     }
 
@@ -1080,6 +1111,10 @@ impl Model {
 
     fn undeployed(&self, account_value: i64) -> i64 {
         self.spot.filter(|_| self.pooled == Some(true)).map_or(0, |(total, _)| (total - account_value).max(0))
+    }
+
+    pub fn cross_equity(&self, account: &Clearinghouse) -> i64 {
+        account.cross_margin_summary.account_value + self.undeployed(account.margin_summary.account_value)
     }
 
     pub fn free_collateral(&self) -> i64 {
